@@ -1460,8 +1460,8 @@ function ExportBtn({ onClick }) {
 function exportCsv(aoa, filename) {
   if (window._heroExportXlsx && window.XLSX) {
     const base = filename.replace(/\.csv$/i, '');
-    exportXlsx({Sheet1: aoa}, base);
-    return;
+    try { exportXlsx({Sheet1: aoa}, base); return; }
+    catch (e) { console.warn('[Hero] Excel export failed, downloading CSV instead', e); }
   }
   const csv = '\uFEFF' + aoa.map(row =>
     row.map(v => {
@@ -6707,6 +6707,7 @@ function App({fbUser,role,presence,onSignOut,onAdminOpen,upgradeRequested,onRequ
     }
   },[visibleTabs]);
 
+  const[dumping,setDumping]=useState(false);
   const onDetailedCsv=useCallback((tabName,month)=>{
     const suffix=month?month.replace(/[^a-z0-9]/gi,'_'):'AllMonths';
     const zf=filters.zones,af=filters.aos;
@@ -6841,6 +6842,14 @@ function App({fbUser,role,presence,onSignOut,onAdminOpen,upgradeRequested,onRequ
             color:l1vMode?'#9A3412':'rgba(255,255,255,.9)',
             whiteSpace:'nowrap'}},
           (l1vMode?'✓ ':'')+'L1 Verified'
+        ),
+        (role==='admin'||role==='full')&&ce('button',{disabled:dumping,
+          title:'Download every lead (all months, current filters) as one Excel file',
+          onClick:()=>{setDumping(true);setTimeout(()=>{try{onDetailedCsv('Full_Dump',null);}finally{setDumping(false);}},50);},
+          style:{flexShrink:0,padding:'4px 14px',fontSize:10,fontWeight:700,fontFamily:'inherit',
+            border:'2px solid rgba(255,255,255,.45)',borderRadius:18,cursor:dumping?'wait':'pointer',
+            background:'#fff',color:'#9A3412',whiteSpace:'nowrap',opacity:dumping?.7:1}},
+          dumping?'Preparing…':'↓ Excel Dump'
         ),
         ce('div',{style:{borderLeft:'1px solid rgba(255,255,255,.25)',paddingLeft:10,marginLeft:4,flexShrink:0}},
           ce(PresenceStrip,{presence,fbUser,role,onSignOut,onAdminOpen})
