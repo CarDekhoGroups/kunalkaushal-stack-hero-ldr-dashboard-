@@ -363,13 +363,20 @@ function sheetUrlToExportCsvUrl(url){
    warning bar instead of quietly showing low numbers. A sheet that stays smaller for 3 loads becomes the new normal. */
 const _sheetWarned = new Set();
 function sheetRowCount(text){ let n=0, i=-1; while((i=text.indexOf('\n', i+1))!==-1) n++; return n; }
+let _sheetWarnDismissed='';
 function sheetWarnBar(){
+  // small notice in the bottom-right corner (does not cover the header / tabs); × hides it until the warning changes
   let el=document.getElementById('sheet-warn');
-  if(!_sheetWarned.size){ if(el) el.remove(); return; }
-  if(!el){ el=document.createElement('div'); el.id='sheet-warn';
-    el.style.cssText='position:fixed;top:0;left:0;right:0;z-index:99999;background:#b45309;color:#fff;font:600 13px/1.45 system-ui,sans-serif;padding:8px 14px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.25)';
+  if(!_sheetWarned.size){ if(el) el.remove(); _sheetWarnDismissed=''; return; }
+  const msg='⚠ '+[..._sheetWarned.values()].map(w=>w.msg).join('  ·  ')+' — the source is probably being updated, so numbers may be incomplete. Sync / refresh again in a few minutes.';
+  if(msg===_sheetWarnDismissed){ if(el) el.remove(); return; }
+  if(!el){ el=document.createElement('div'); el.id='sheet-warn'; el.setAttribute('role','status');
+    el.style.cssText='position:fixed;right:16px;bottom:16px;z-index:99999;max-width:360px;background:#b45309;color:#fff;font:500 12px/1.4 system-ui,sans-serif;padding:8px 30px 8px 12px;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.3)';
+    el.innerHTML='<span></span><button type="button" title="Dismiss" aria-label="Dismiss" style="position:absolute;top:3px;right:6px;background:none;border:0;color:#fff;font-size:17px;line-height:1;cursor:pointer;padding:2px">×</button>';
+    el.querySelector('button').onclick=()=>{ _sheetWarnDismissed=el.dataset.msg||''; el.remove(); };
     document.body.appendChild(el); }
-  el.textContent='⚠ '+[..._sheetWarned.values()].map(w=>w.msg).join('  ·  ')+' — the source is probably being updated, so numbers may be incomplete. Sync / refresh again in a few minutes.';
+  el.dataset.msg=msg;
+  el.querySelector('span').textContent=msg;
 }
 async function guardedSheetText(key, label, fetchText){
   const K='sheetRows:'+key; let prev=null;
