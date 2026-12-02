@@ -15,8 +15,8 @@ import json, re, sys
 WORKBOOKS = {  # one lead-master workbook per month (same ids for every brand; each brand has its own tab)
     "Apr'2026": "1ApNKQtNvPJ0H9WVAgqLU8jBozEl5K1zn-vCY0iaEi_g", "May'2026": "1jnhdvPUEefW7HrD44ffvH2k3v0eUe2JGolXkX6EIKbQ",
     "Jun'2026": "1qAvzs6ucsPtk3joTsYeHijk2Tx_JRcCBsXzKDbnEOPc", "Jul'2026": "1t29vI-JdKu7HDaaLX33N3wFnhylFLbOkwPhyWc6ZKiA",
-    "Aug'2026": "18oNdrfWNJjZkpBRe3dsoj8r-auOVeZyad9dbJ1lIMAo", "Sep'2026": "1tkvHOk6S3tdl1Mdzcfi1b5B8yeyIcWXtKs3jmiVroDM",
-    "Oct'2026": "1WgyRvNW02UxCYyhQDLfaFa86RciciSeGXeQmBF7ymIg", "Nov'2026": "1MdlYzXsJ1rAZ1PfVDNXE7n8IGaHQuoW25QHh3tq6XRc"}
+    "Aug'2026": "18oNdrfWNJjZkpBRe3dsoj8r-auOVeZyad9dbJ1lIMAo", "Sep'2026": "1d5XJGbZqvg0BIpOaUG0iX4OTqX7R_PkS64dBknVX8aI",
+    "Oct'2026": "1tkvHOk6S3tdl1Mdzcfi1b5B8yeyIcWXtKs3jmiVroDM", "Nov'2026": "1WgyRvNW02UxCYyhQDLfaFa86RciciSeGXeQmBF7ymIg", "Dec\'2026": "1MdlYzXsJ1rAZ1PfVDNXE7n8IGaHQuoW25QHh3tq6XRc"}
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 BRANDS = {
