@@ -1030,11 +1030,8 @@ function buildPayload(joinedRows){
   const city_state=new Array(cityArr.length).fill(0);
   for(const r of joinedRows) city_state[cityMap[r.city||'Unknown']]=stMap[r.state||'Unknown'];
 
-  function isRetailed(r){
-    if(!r.isBooked||!r.booking_month||!r.lead_month)return false;
-    const d=heroMonthOrder(r.booking_month)-heroMonthOrder(r.lead_month);
-    return d>=0&&d<=2;
-  }
+  // On Create: retail within N..N+2 of the lead month. On Update: any retail on/after the lead month (no upper limit).
+  const isRetailed=r=>isRetailedLead(r,'create');
 
   // On Create accumulators (lead_month dimension, all leads + unique subset)
   const monthlyA=new Map(),smA=new Map(),mmA=new Map(),stmA=new Map(),ltmA=new Map();
@@ -1089,6 +1086,8 @@ function buildPayload(joinedRows){
     const L=1,R=isRetailed(r)?(r.retailCount||1):0;
     const Rd=isRetailed(r)?(r.retailDmsCount||0):0;
     const Rc=isRetailed(r)?(r.retailCoCount||0):0;
+    const okU=isRetailedLead(r,'update');
+    const Ru=okU?(r.retailCount||1):0,Rud=okU?(r.retailDmsCount||0):0,Ruc=okU?(r.retailCoCount||0):0;
 
     // On Create (lead_month dimension)
     a4(monthlyA,li+'',L,R,Rd,Rc);
@@ -1116,24 +1115,24 @@ function buildPayload(joinedRows){
 
     // On Update: leads always fixed to creation month (li); retail by booking month (bmi)
     const bmi=(r.isBooked&&r.booking_month)?lmMap[r.booking_month]:li;
-    a4(bm_mA,li+'',L,0,0,0);if(R>0)a4(bm_mA,bmi+'',0,R,Rd,Rc);
-    a4(bm_smA,si+'|'+li,L,0,0,0);if(R>0)a4(bm_smA,si+'|'+bmi,0,R,Rd,Rc);
-    a4(bm_mmA,mi+'|'+si+'|'+li,L,0,0,0);if(R>0)a4(bm_mmA,mi+'|'+si+'|'+bmi,0,R,Rd,Rc);
-    a4(bm_stmA,sti+'|'+si+'|'+li,L,0,0,0);if(R>0)a4(bm_stmA,sti+'|'+si+'|'+bmi,0,R,Rd,Rc);
-    a4(bm_ltmA,lti+'|'+si+'|'+li,L,0,0,0);if(R>0)a4(bm_ltmA,lti+'|'+si+'|'+bmi,0,R,Rd,Rc);
-    a4(bm_mxstA,mi+'|'+sti+'|'+li,L,0,0,0);if(R>0)a4(bm_mxstA,mi+'|'+sti+'|'+bmi,0,R,Rd,Rc);
-    a4(bm_cmA,ci+'|'+li,L,0,0,0);if(R>0)a4(bm_cmA,ci+'|'+bmi,0,R,Rd,Rc);
-    a4(bm_csmA,ci+'|'+si+'|'+li,L,0,0,0);if(R>0)a4(bm_csmA,ci+'|'+si+'|'+bmi,0,R,Rd,Rc);
-    a4(bm_cxmA,ci+'|'+mi+'|'+li,L,0,0,0);if(R>0)a4(bm_cxmA,ci+'|'+mi+'|'+bmi,0,R,Rd,Rc);
-    a4(bm_univA,mi+'|'+si+'|'+sti+'|'+lti+'|'+li,L,0,0,0);if(R>0)a4(bm_univA,mi+'|'+si+'|'+sti+'|'+lti+'|'+bmi,0,R,Rd,Rc);
+    a4(bm_mA,li+'',L,0,0,0);if(Ru>0)a4(bm_mA,bmi+'',0,Ru,Rud,Ruc);
+    a4(bm_smA,si+'|'+li,L,0,0,0);if(Ru>0)a4(bm_smA,si+'|'+bmi,0,Ru,Rud,Ruc);
+    a4(bm_mmA,mi+'|'+si+'|'+li,L,0,0,0);if(Ru>0)a4(bm_mmA,mi+'|'+si+'|'+bmi,0,Ru,Rud,Ruc);
+    a4(bm_stmA,sti+'|'+si+'|'+li,L,0,0,0);if(Ru>0)a4(bm_stmA,sti+'|'+si+'|'+bmi,0,Ru,Rud,Ruc);
+    a4(bm_ltmA,lti+'|'+si+'|'+li,L,0,0,0);if(Ru>0)a4(bm_ltmA,lti+'|'+si+'|'+bmi,0,Ru,Rud,Ruc);
+    a4(bm_mxstA,mi+'|'+sti+'|'+li,L,0,0,0);if(Ru>0)a4(bm_mxstA,mi+'|'+sti+'|'+bmi,0,Ru,Rud,Ruc);
+    a4(bm_cmA,ci+'|'+li,L,0,0,0);if(Ru>0)a4(bm_cmA,ci+'|'+bmi,0,Ru,Rud,Ruc);
+    a4(bm_csmA,ci+'|'+si+'|'+li,L,0,0,0);if(Ru>0)a4(bm_csmA,ci+'|'+si+'|'+bmi,0,Ru,Rud,Ruc);
+    a4(bm_cxmA,ci+'|'+mi+'|'+li,L,0,0,0);if(Ru>0)a4(bm_cxmA,ci+'|'+mi+'|'+bmi,0,Ru,Rud,Ruc);
+    a4(bm_univA,mi+'|'+si+'|'+sti+'|'+lti+'|'+li,L,0,0,0);if(Ru>0)a4(bm_univA,mi+'|'+si+'|'+sti+'|'+lti+'|'+bmi,0,Ru,Rud,Ruc);
 
     // Web ID (Direct Push / L1 Nurtured) dimension
     a4(wmA,wi+'|'+li,L,R,Rd,Rc);
     a4(cwmA,ci+'|'+wi+'|'+li,L,R,Rd,Rc);
     a4(wunivA,mi+'|'+wi+'|'+sti+'|'+lti+'|'+li,L,R,Rd,Rc);
-    a4(bm_wmA,wi+'|'+li,L,0,0,0);if(R>0)a4(bm_wmA,wi+'|'+bmi,0,R,Rd,Rc);
-    a4(bm_cwmA,ci+'|'+wi+'|'+li,L,0,0,0);if(R>0)a4(bm_cwmA,ci+'|'+wi+'|'+bmi,0,R,Rd,Rc);
-    a4(bm_wunivA,mi+'|'+wi+'|'+sti+'|'+lti+'|'+li,L,0,0,0);if(R>0)a4(bm_wunivA,mi+'|'+wi+'|'+sti+'|'+lti+'|'+bmi,0,R,Rd,Rc);
+    a4(bm_wmA,wi+'|'+li,L,0,0,0);if(Ru>0)a4(bm_wmA,wi+'|'+bmi,0,Ru,Rud,Ruc);
+    a4(bm_cwmA,ci+'|'+wi+'|'+li,L,0,0,0);if(Ru>0)a4(bm_cwmA,ci+'|'+wi+'|'+bmi,0,Ru,Rud,Ruc);
+    a4(bm_wunivA,mi+'|'+wi+'|'+sti+'|'+lti+'|'+li,L,0,0,0);if(Ru>0)a4(bm_wunivA,mi+'|'+wi+'|'+sti+'|'+lti+'|'+bmi,0,Ru,Rud,Ruc);
 
     // Retail Dispersion (day-bucket legacy — kept for data integrity)
     if(r.isBooked&&r.leadDate&&r.retailDate){
@@ -1144,22 +1143,26 @@ function buildPayload(joinedRows){
       a4(bdmA,rep+'|'+si+'|'+li,1,Ra2,Rd2,Rc2);
       if(r.isUnique)a4(u_bdmA,rep+'|'+si+'|'+li,1,Ra2,Rd2,Rc2);
     }
+    if(okU){ // purchased-model matrices, On Update
+      const Rd3=(r.callType==='dms')?1:0,Rc3=(r.callType==='co')?1:0;
+      const purU=idx(purMdlArr,purMdlMap,canonPurMdl(r.purchasedModel||''));
+      a4(bm_pmsmA,purU+'|'+si+'|'+bmi,0,1,Rd3,Rc3);
+      a4(bm_pm_ltmA,purU+'|'+lti+'|'+si+'|'+bmi,0,1,Rd3,Rc3);
+      a4(bm_pm_csmA,purU+'|'+ci+'|'+si+'|'+bmi,0,1,Rd3,Rc3);
+      a4(bm_pm_mxstA,purU+'|'+sti+'|'+bmi,0,1,Rd3,Rc3);
+    }
     // Retail Dispersion Model: SAME vs CROSS per enquired model (all filter dims)
     if(isRetailed(r)){
       const Ra2=1,Rd2=(r.callType==='dms')?1:0,Rc2=(r.callType==='co')?1:0;
       const purMI=idx(purMdlArr,purMdlMap,canonPurMdl(r.purchasedModel||''));
       // Purchased-model × source × month (retail only — L=0)
       a4(pmsmA,purMI+'|'+si+'|'+li,0,Ra2,Rd2,Rc2);
-      a4(bm_pmsmA,purMI+'|'+si+'|'+bmi,0,Ra2,Rd2,Rc2);
       // Purchased-model × LT × source × month (retail only — L=0)
       a4(pm_ltmA,purMI+'|'+lti+'|'+si+'|'+li,0,Ra2,Rd2,Rc2);
-      a4(bm_pm_ltmA,purMI+'|'+lti+'|'+si+'|'+bmi,0,Ra2,Rd2,Rc2);
       // Purchased-model × city × source × month (retail only — L=0)
       a4(pm_csmA,purMI+'|'+ci+'|'+si+'|'+li,0,Ra2,Rd2,Rc2);
-      a4(bm_pm_csmA,purMI+'|'+ci+'|'+si+'|'+bmi,0,Ra2,Rd2,Rc2);
       // Purchased-model × state × month (retail only — L=0): for retail heatmap
       a4(pm_mxstA,purMI+'|'+sti+'|'+li,0,Ra2,Rd2,Rc2);
-      a4(bm_pm_mxstA,purMI+'|'+sti+'|'+bmi,0,Ra2,Rd2,Rc2);
       const enqN=normMdl(r.model);
       const purN=normMdl(r.purchasedModel);
       if(purN){
@@ -1503,10 +1506,10 @@ function DetailedCsvBtn({onClick}) {
   }, '\u2193 Detailed CSV');
 }
 
-function isRetailedLead(r) {
+function isRetailedLead(r, mode) {
   if (!r.isBooked || !r.booking_month || !r.lead_month) return false;
   const d = heroMonthOrder(r.booking_month) - heroMonthOrder(r.lead_month);
-  return d >= 0 && d <= 2;
+  return d >= 0 && (mode === 'update' || d <= 2);
 }
 
 function exportDetailedCsv(rawJoined, filters, RT, leadsMode, filename, monthOverride, viewerMode, nsRetailRows) {
@@ -1651,7 +1654,7 @@ function exportLeadCategDetailedCsv(rawJoined, filters, RT, leadsMode, filename,
 
   function buildBaseRowLC(r) {
     const statusName = r.statusName || '';
-    const isRA = isRetailedLead(r);
+    const isRA = isRetailedLead(r, leadsMode);
     const isBP = BP_STATUS.has(String(statusName).trim().toLowerCase()) ? 'Yes' : 'No';
     return [
       r.encryptMobile||'', r.idVerifiedLead||'', r.opty_id,
@@ -2976,7 +2979,7 @@ const WebIdTab = React.memo(function WebIdTab({ data, filters, months, RT, onDet
       const leadMonth = row.lead_month;
       const retailMonth = (leadsMode==='update'&&row.isBooked&&row.booking_month)?row.booking_month:row.lead_month;
       const inL = leadMonth === M;
-      const isR = isRetailedLead(row);
+      const isR = isRetailedLead(row, leadsMode);
       const purOk = allPurMdl||!isR||pmf.has(canonPurMdl(row.purchasedModel||''));
       const rVal = (isR&&purOk&&(RT==='dms'?row.callType==='dms':RT==='co'?row.callType==='co':true))?1:0;
       const inR = rVal>0 && retailMonth===M;
@@ -3098,7 +3101,7 @@ const WebIdTab = React.memo(function WebIdTab({ data, filters, months, RT, onDet
       const leadMonth = row.lead_month;
       const retailMonth = (leadsMode==='update'&&row.isBooked&&row.booking_month)?row.booking_month:row.lead_month;
       const inL = mSet.has(leadMonth);
-      const isR = isRetailedLead(row);
+      const isR = isRetailedLead(row, leadsMode);
       const purOk = allPurMdl||!isR||pmf.has(canonPurMdl(row.purchasedModel||''));
       const rVal = (isR&&purOk&&(RT==='dms'?row.callType==='dms':RT==='co'?row.callType==='co':true))?1:0;
       const inR = rVal>0 && mSet.has(retailMonth);
@@ -3245,7 +3248,7 @@ const GeoAndDealerTab = React.memo(function GeoAndDealerTab({ data, filters, mon
       let e = acc.get(key);
       if (!e) { e = { dealer, ao, state, region, city:r.city||'', oemCrmId:r.oemCrmId||'', leads:0, retail:0, wip:0, dp:0, l1:0, lost:0 }; acc.set(key, e); }
       e.leads++;
-      const isR = isRetailedLead(r);
+      const isR = isRetailedLead(r, leadsMode);
       const purOk = allPurMdl || !isR || pmf.has(canonPurMdl(r.purchasedModel||''));
       if (purOk && (RT === 'dms' ? (isR && r.callType === 'dms') : RT === 'co' ? (isR && r.callType === 'co') : isR)) e.retail++;
       const wid = String(r.webId || '').trim().toLowerCase();
@@ -3559,7 +3562,7 @@ const StateSourceTab = React.memo(function StateSourceTab({ data, filters, month
       const region = (r.region || '').trim() || 'Unknown';
       const state  = (r.state  || '').trim() || 'Unknown';
       const src    = r.source  || 'Unknown';
-      const isR    = isRetailedLead(r);
+      const isR    = isRetailedLead(r, leadsMode);
       const purOk  = allPurMdl || !isR || pmf.has(canonPurMdl(r.purchasedModel||''));
       const ret    = purOk ? (RT==='dms' ? (isR&&r.callType==='dms'?1:0) : RT==='co' ? (isR&&r.callType==='co'?1:0) : isR?1:0) : 0;
       gL++; gR += ret;
@@ -3867,7 +3870,7 @@ const TargetDeliveryTab = React.memo(function TargetDeliveryTab({ data, filters,
       let d = delMap.get(key);
       if (!d){d={l:0,r:0};delMap.set(key,d);}
       d.l++;
-      const isR = isRetailedLead(r);
+      const isR = isRetailedLead(r, leadsMode);
       const purOk = allPurMdl || !isR || pmf.has(canonPurMdl(r.purchasedModel||''));
       if (purOk && (RT==='dms'?(isR&&r.callType==='dms'):RT==='co'?(isR&&r.callType==='co'):isR)) d.r++;
     }
@@ -5611,7 +5614,7 @@ const PivotTab = React.memo(function PivotTab({ data, filters, months, RT, onDet
       if (!allSt  && !stf.has(r.state))   continue;
       if (!allC   && !cf.has(r.city))     continue;
       const L  = 1;
-      const isR = isRetailedLead(r);
+      const isR = isRetailedLead(r, leadsMode);
       const purOk = allPurMdl || !isR || pmf.has(canonPurMdl(r.purchasedModel||''));
       const R  = (isR && purOk) ? 1 : 0;
       const Rd = (R && r.callType === 'dms') ? 1 : 0;
@@ -5661,7 +5664,7 @@ const PivotTab = React.memo(function PivotTab({ data, filters, months, RT, onDet
       console.log('4. Total leads in rawJoined:', rj ? rj.length : 0);
 
       // 5. Total retails
-      const totalR = rj ? rj.filter(r=>isRetailedLead(r)).length : 0;
+      const totalR = rj ? rj.filter(r=>isRetailedLead(r,lm)).length : 0;
       console.log('5. Total retails (isRetailedLead):', totalR);
 
       // 6. Sample Model × Month lead aggregation
@@ -5679,7 +5682,7 @@ const PivotTab = React.memo(function PivotTab({ data, filters, months, RT, onDet
       // 7. Sample Model × Month retail aggregation
       if (rj && rj.length) {
         const retAgg = new Map();
-        rj.filter(r=>isRetailedLead(r)).slice(0,200).forEach(r => {
+        rj.filter(r=>isRetailedLead(r,lm)).slice(0,200).forEach(r => {
           const effM = (lm==='update'&&r.isBooked&&r.booking_month)?r.booking_month:r.lead_month;
           const k = (r.model||'Unknown') + '|' + (effM||'Unknown');
           retAgg.set(k, (retAgg.get(k)||0) + 1);
