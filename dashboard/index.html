@@ -397,7 +397,8 @@ async function guardedSheetText(key, label, fetchText){
   return text;
 }
 function sheetLabel(url){ const e=Object.entries(HERO_LEAD_MASTER_BY_MONTH).find(([m,u])=>u===url); return e ? 'Lead Master '+e[0] : 'Retail sheet'; }
-async function fetchSheetCsv(url,useExport){ return guardedSheetText(url, sheetLabel(url), ()=>fetchSheetCsvRaw(url,useExport)); }
+// row-count memory is kept per month label + sheet: a rolling workbook that moves to a new month starts fresh
+async function fetchSheetCsv(url,useExport){ return guardedSheetText(sheetLabel(url)+'|'+url, sheetLabel(url), ()=>fetchSheetCsvRaw(url,useExport)); }
 async function fetchSheetCsvRaw(url,useExport){
   const csvUrl=useExport?sheetUrlToExportCsvUrl(url):sheetUrlToCsvUrl(url);
   let res;
