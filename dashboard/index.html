@@ -214,6 +214,7 @@ td.sub-label{font-size:calc(11px * var(--dashboard-font-scale))}
 .fs-btn:hover:not(:disabled){background:rgba(255,255,255,.25)}
 .fs-btn:disabled{opacity:.35;cursor:default}
 .fs-btn:focus-visible{outline:2px solid #fff;outline-offset:1px}
+.fs-9{font-size:calc(9px * var(--dashboard-font-scale))}.fs-10{font-size:calc(10px * var(--dashboard-font-scale))}.fs-105{font-size:calc(10.5px * var(--dashboard-font-scale))}.fs-11{font-size:calc(11px * var(--dashboard-font-scale))}.fs-115{font-size:calc(11.5px * var(--dashboard-font-scale))}.fs-12{font-size:calc(12px * var(--dashboard-font-scale))}.fs-13{font-size:calc(13px * var(--dashboard-font-scale))}.fs-14{font-size:calc(14px * var(--dashboard-font-scale))}.fs-18{font-size:calc(18px * var(--dashboard-font-scale))}.fs-22{font-size:calc(22px * var(--dashboard-font-scale))}.fs-32{font-size:calc(32px * var(--dashboard-font-scale))}
 </style>
 </head>
 <body>
@@ -6325,17 +6326,875 @@ const PivotTab = React.memo(function PivotTab({ data, filters, months, RT, onDet
    ════════════════════════════════════════════════════════════════════ */
 const FONT_STEPS=[0.85,0.90,0.95,1.00,1.05,1.10,1.15,1.20,1.25];
 const FONT_MIN=FONT_STEPS[0],FONT_MAX=FONT_STEPS[FONT_STEPS.length-1];
+/* ════════════════════════════════════════════════════════════════════
+   TVS-PARITY TABS — Day on Day, Model Month-on-Month, Status Funnel, Retail Ageing,
+   Lead → Retail TAT, Vahan Gap. Ported from the TVS dashboard, computed here from the joined
+   lead rows (rawJoined) so every global filter applies (Zone / AO / Lead Categorisation are
+   applied upstream in App). Retail rules are the dashboard's own (isRetailedLead):
+     On Create : retails of leads created that month, booked within N..N+2
+     On Update : retails in their booking (performance) month, no upper limit
+   ════════════════════════════════════════════════════════════════════ */
+function heroYm(lbl) { const x = /([A-Za-z]+)'(\d+)/.exec(lbl || ''); if (!x) return 0; let y = +x[2]; if (y < 100) y += 2000; const m = MONTHS.indexOf(x[1]) + 1; return m > 0 ? y * 100 + m : 0; }
+function heroDayKey(d) { return (d instanceof Date && !isNaN(d.getTime())) ? d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate() : 0; }
+function heroDaySerial(k) { return Date.UTC(Math.floor(k / 10000), Math.floor(k / 100) % 100 - 1, k % 100) / 864e5; }
+function heroFmtDelta(v, unit) {
+  if (v == null || !isFinite(v)) return null;
+  return { up: v >= 0, txt: (v >= 0 ? '▲ +' : '▼ −') + Math.abs(v).toFixed(1) + unit };
+}
+// Row predicates for the global filters. Leads follow every filter except Purch. Model; retails follow
+// Purch. Model instead of the (enquired) Model filter when one is selected — the same rule as TVS.
+function heroRowPreds(filters) {
+  const has = s => !!(s && s.size);
+  const f = (s, v) => !has(s) || s.has(v);
+  const pm = has(filters.purMdls) ? filters.purMdls : null;
+  const base = r => f(filters.leadTypes, r.lt || 'Unknown') && f(filters.sources, r.source || 'Unknown')
+    && f(filters.states, r.state || 'Unknown') && f(filters.cities, r.city || 'Unknown');
+  return {
+    pmOn: !!pm,
+    base,
+    okLead: r => base(r) && f(filters.models, r.model || 'Unknown'),
+    okRet: r => base(r) && (pm ? pm.has(canonPurMdl(r.purchasedModel || '')) : f(filters.models, r.model || 'Unknown')),
+  };
+}
+// Retail split of one joined lead row: [DMS, Call Out, other]
+function heroRetSplit(r) {
+  const d = r.retailDmsCount || 0, c = r.retailCoCount || 0;
+  return [d, c, Math.max(0, (r.retailCount || 1) - d - c)];
+}
+function heroRtVal(r, RT) { const s = heroRetSplit(r); return RT === 'dms' ? s[0] : RT === 'co' ? s[1] : s[0] + s[1] + s[2]; }
+// Day key of a lead (its creation day; YYYYMM00 when the date is missing or outside the lead month)
+function heroLeadKey(r) { const ym = heroYm(r.lead_month), k = heroDayKey(r.leadDate); return (k && Math.floor(k / 100) === ym) ? k : ym * 100; }
+// Day key of a retail: On Create = the lead's creation day; On Update = the retail day within the booking month
+function heroRetKey(r, upd) {
+  if (!upd) return heroLeadKey(r);
+  const ym = heroYm(r.booking_month), k = heroDayKey(r.retailDate);
+  return (k && Math.floor(k / 100) === ym) ? k : ym * 100;
+}
+const heroCanExport = () => !!window._heroExportXlsx;
+const heroEmpty = (icon, title, body) => ce('div', { className: 'card', style: { padding: '40px 24px', textAlign: 'center', color: '#64748B' } },
+  icon && ce('div', { className: 'fs-32', style: { marginBottom: 10 } }, icon),
+  ce('div', { className: 'fs-14', style: { fontWeight: 700, color: '#334155', marginBottom: 6 } }, title),
+  body && ce('div', { className: 'fs-12', style: { maxWidth: 580, margin: '0 auto', lineHeight: 1.5 } }, body));
+
+/* ── DAY ON DAY ─────────────────────────────────────────────────────── */
+const HeroDailyTab = React.memo(function HeroDailyTab({ rawJoined, filters, months, RT, leadsMode }) {
+  const upd = leadsMode === 'update';
+  const chartRef = useRef(); const chartInst = useRef();
+  const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+  const opts = useMemo(() => (months || []).filter(m => m && m !== '\x00'), [months]);
+  const [sel, setSel] = useState(opts[0] || '');
+  useEffect(() => { if (opts.length && !opts.includes(sel)) setSel(opts[0]); }, [opts]);
+  const idx = opts.indexOf(sel);
+
+  const [rangeFrom, setRangeFrom] = useState('');
+  const [rangeTo, setRangeTo] = useState('');
+  const rg = useMemo(() => { const f = rangeFrom || rangeTo, t = rangeTo || rangeFrom; if (!f) return null; return f <= t ? [f, t] : [t, f]; }, [rangeFrom, rangeTo]);
+  const rgInt = rg ? [+rg[0].replace(/-/g, ''), +rg[1].replace(/-/g, '')] : null;
+  const periodTxt = rg ? (rg[0] === rg[1] ? rg[0] : rg[0] + ' to ' + rg[1]) : sel;
+  const pickMonth = m => { setRangeFrom(''); setRangeTo(''); setSel(m); };
+  const bounds = useMemo(() => {
+    const yms = opts.map(heroYm).filter(Boolean);
+    if (!yms.length) return ['', ''];
+    const lo = Math.min(...yms), hi = Math.max(...yms);
+    const e = new Date(Math.floor(hi / 100), hi % 100, 0).getDate();
+    return [Math.floor(lo / 100) + '-' + String(lo % 100).padStart(2, '0') + '-01', Math.floor(hi / 100) + '-' + String(hi % 100).padStart(2, '0') + '-' + String(e).padStart(2, '0')];
+  }, [opts]);
+
+  // Per-day totals under the current filters: day key -> count (YYYYMM00 = no day in that month)
+  const D = useMemo(() => {
+    const P = heroRowPreds(filters);
+    const L = new Map(), Rd = new Map(), Rc = new Map(), Ro = new Map();
+    const add = (m, k, v) => { if (v) m.set(k, (m.get(k) || 0) + v); };
+    for (const r of (rawJoined || [])) {
+      if (P.okLead(r)) add(L, heroLeadKey(r), 1);
+      if (!isRetailedLead(r, upd ? 'update' : 'create') || !P.okRet(r)) continue;
+      const k = heroRetKey(r, upd), s = heroRetSplit(r);
+      add(Rd, k, s[0]); add(Rc, k, s[1]); add(Ro, k, s[2]);
+    }
+    let anyO = false; for (const v of Ro.values()) if (v) { anyO = true; break; }
+    return { L, Rd, Rc, Ro, anyO };
+  }, [rawJoined, filters, upd]);
+
+  const showD = RT !== 'co', showC = RT !== 'dms', showO = RT === 'all' && D.anyO;
+
+  const view = useMemo(() => {
+    const g = (m, k) => m.get(k) || 0;
+    const calc = (cym, cdim) => {
+      const L = [], Rd = [], Rc = [], Ro = [];
+      for (let d = 1; d <= cdim; d++) { const k = cym * 100 + d; L.push(g(D.L, k)); Rd.push(g(D.Rd, k)); Rc.push(g(D.Rc, k)); Ro.push(g(D.Ro, k)); }
+      const k0 = cym * 100;
+      return { L, Rd, Rc, Ro, uL: g(D.L, k0), uRd: g(D.Rd, k0), uRc: g(D.Rc, k0), uRo: g(D.Ro, k0) };
+    };
+    const mkDay = (y, m, d, c, i) => {
+      const rd = showD ? c.Rd[i] : 0, rc = showC ? c.Rc[i] : 0, ro = showO ? c.Ro[i] : 0;
+      return { d, yr: y, mo: m, wd: WD[new Date(y, m - 1, d).getDay()], l: c.L[i], rd, rc, ro, r: rd + rc + ro, l2r: c.L[i] > 0 ? (rd + rc + ro) / c.L[i] * 100 : 0 };
+    };
+    if (rg) {
+      const days = []; const optYm = new Set(opts.map(heroYm));
+      let y = +rg[0].slice(0, 4), m = +rg[0].slice(5, 7);
+      const ey = +rg[1].slice(0, 4), em = +rg[1].slice(5, 7);
+      while (y * 100 + m <= ey * 100 + em) {
+        if (optYm.has(y * 100 + m)) {
+          const dim = new Date(y, m, 0).getDate(), c = calc(y * 100 + m, dim);
+          for (let i = 0; i < dim; i++) { const k = y * 10000 + m * 100 + i + 1; if (k >= rgInt[0] && k <= rgInt[1]) days.push(mkDay(y, m, i + 1, c, i)); }
+        }
+        m++; if (m > 12) { m = 1; y++; }
+      }
+      if (!days.length) return null;
+      let lastI = -1, lastLI = -1;
+      days.forEach((x, i) => { if (x.l > 0 || x.r > 0) lastI = i; if (x.l > 0) lastLI = i; });
+      const sh = days.slice(0, lastI + 1);
+      const sum = f => sh.reduce((a, x) => a + x[f], 0);
+      const tL = sum('l'), tRd = sum('rd'), tRc = sum('rc'), tRo = sum('ro'), tR = tRd + tRc + tRo;
+      return { year: +rg[0].slice(0, 4), mon: +rg[0].slice(5, 7), days, shown: sh, last: sh.length, uL: 0, uR: 0, nRd: 0, nRc: 0, nRo: 0,
+        dL: tL, dR: tR, tL, tR, tRd, tRc, tRo, peak: sh.length ? sh.reduce((b, x) => (x.l > b.l ? x : b), sh[0]) : null,
+        avgL: lastLI >= 0 ? tL / (lastLI + 1) : 0, l2r: tL > 0 ? tR / tL * 100 : 0, cmp: null, range: true };
+    }
+    const ym = heroYm(sel);
+    if (!ym) return null;
+    const year = Math.floor(ym / 100), mon = ym % 100, dim = new Date(year, mon, 0).getDate();
+    const pYear = mon === 1 ? year - 1 : year, pMon = mon === 1 ? 12 : mon - 1, pDim = new Date(pYear, pMon, 0).getDate();
+    const cur = calc(ym, dim);
+    let last = 0, lastL = 0;
+    for (let i = 0; i < dim; i++) { if (cur.L[i] > 0 || cur.Rd[i] > 0 || cur.Rc[i] > 0 || cur.Ro[i] > 0) last = i + 1; if (cur.L[i] > 0) lastL = i + 1; }
+    const days = []; for (let i = 0; i < dim; i++) days.push(mkDay(year, mon, i + 1, cur, i));
+    const shown = days.slice(0, Math.max(last, 1));
+    const sum = f => shown.reduce((a, x) => a + x[f], 0);
+    const dL = sum('l'), dRd = sum('rd'), dRc = sum('rc'), dRo = sum('ro');
+    const nRd = showD ? cur.uRd : 0, nRc = showC ? cur.uRc : 0, nRo = showO ? cur.uRo : 0, uR = nRd + nRc + nRo;
+    const tL = dL + cur.uL, tRd = dRd + nRd, tRc = dRc + nRc, tRo = dRo + nRo, tR = tRd + tRc + tRo;
+    const peak = shown.reduce((b, x) => (x.l > b.l ? x : b), shown[0]);
+    // Month-to-date comparison: days 1..cut against days 1..cut of the previous month (cut = latest day with leads)
+    let cmp = null;
+    {
+      const prev = calc(pYear * 100 + pMon, pDim);
+      if (prev.L.some(v => v > 0) && lastL > 0) {
+        const cut = lastL, pcut = Math.min(cut, pDim);
+        const win = (A, n) => { let s = 0; for (let i = 0; i < Math.min(n, A.length); i++) s += A[i]; return s; };
+        const rsum = (c, n) => (showD ? win(c.Rd, n) : 0) + (showC ? win(c.Rc, n) : 0) + (showO ? win(c.Ro, n) : 0);
+        const cL = win(cur.L, cut), pL = win(prev.L, pcut), cR = rsum(cur, cut), pR = rsum(prev, pcut);
+        const cPk = Math.max(...cur.L.slice(0, cut)), pPk = Math.max(...prev.L.slice(0, pcut));
+        const pct = (a, b) => (b > 0 ? (a - b) / b * 100 : null);
+        cmp = { label: '1–' + cut + ' ' + MONTHS[pMon - 1], leads: pct(cL, pL), retails: pct(cR, pR),
+          l2r: (cL > 0 && pL > 0) ? (cR / cL - pR / pL) * 100 : null, avg: pct(cL / cut, pL / pcut), peak: pct(cPk, pPk) };
+      }
+    }
+    return { year, mon, dim, days, shown, last, uL: cur.uL, uR, nRd, nRc, nRo, dL, dR: dRd + dRc + dRo, tL, tR, tRd, tRc, tRo, peak,
+      avgL: lastL ? dL / lastL : 0, l2r: tL > 0 ? tR / tL * 100 : 0, cmp };
+  }, [D, sel, rg, opts, showD, showC, showO]);
+
+  const dayLbl = x => (rg ? x.d + ' ' + MONTHS[x.mo - 1] + (rg[0].slice(0, 4) !== rg[1].slice(0, 4) ? ' ' + String(x.yr).slice(2) : '') : String(x.d));
+  useEffect(() => {
+    const canvas = chartRef.current;
+    if (!canvas || !window.Chart || !view || view.last === 0) return;
+    if (chartInst.current) { try { chartInst.current.destroy(); } catch (e) {} }
+    const Dd = view.days;
+    const ds = [
+      { label: 'Leads', data: Dd.map(x => x.l), backgroundColor: '#0030872a', borderColor: '#003087', borderWidth: 1.5, borderRadius: 3, stack: 'leads', yAxisID: 'y' },
+      { label: 'Retail — DMS', data: Dd.map(x => x.rd), backgroundColor: '#EA580C80', borderColor: '#EA580C', borderWidth: 1.5, borderRadius: 3, stack: 'retail', yAxisID: 'y' },
+      { label: 'Retail — Call Out', data: Dd.map(x => x.rc), backgroundColor: '#7C3AED80', borderColor: '#7C3AED', borderWidth: 1.5, borderRadius: 3, stack: 'retail', yAxisID: 'y' },
+    ];
+    if (showO) ds.push({ label: 'Retail — Other', data: Dd.map(x => x.ro), backgroundColor: '#94A3B880', borderColor: '#64748B', borderWidth: 1.5, borderRadius: 3, stack: 'retail', yAxisID: 'y' });
+    ds.push({ label: 'L2R%', data: Dd.map(x => parseFloat(x.l2r.toFixed(2))), type: 'line', borderColor: '#F5A623', backgroundColor: 'transparent', borderWidth: 2.5, pointRadius: 4, pointBackgroundColor: '#F5A623', yAxisID: 'y2', tension: .3 });
+    chartInst.current = new Chart(canvas, {
+      type: 'bar', data: { labels: Dd.map(dayLbl), datasets: ds },
+      options: {
+        responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { position: 'top', labels: { boxWidth: 10, boxHeight: 10, font: { size: 10, family: 'DM Mono,monospace' }, color: '#475569' } },
+          tooltip: { backgroundColor: 'rgba(11,22,41,.92)', titleColor: '#DBEAFE', bodyColor: '#93C5FD', footerColor: '#FDE68A', padding: 10, cornerRadius: 8,
+            callbacks: { title: it => { const x = Dd[it[0].dataIndex]; return x.d + ' ' + MONTHS[x.mo - 1] + ' ' + x.yr + ' (' + x.wd + ')'; },
+                         footer: it => 'Total retail: ' + Nf(Dd[it[0].dataIndex].r) } },
+        },
+        scales: {
+          x: { stacked: true, grid: { color: 'rgba(100,116,139,.1)' }, ticks: { color: '#475569', font: { size: 10 } }, title: { display: true, text: rg ? 'Date' : 'Day of month', color: '#94a3b8', font: { size: 9 } } },
+          y: { stacked: true, grid: { color: 'rgba(100,116,139,.1)' }, ticks: { color: '#475569', font: { size: 10 } }, position: 'left', beginAtZero: true, title: { display: true, text: 'Volume', color: '#94a3b8', font: { size: 9 } } },
+          y2: { stacked: false, position: 'right', ticks: { color: '#F5A623', font: { size: 10 }, callback: v => v + '%' }, grid: { display: false }, title: { display: true, text: 'L2R%', color: '#F5A623', font: { size: 9 } }, beginAtZero: true },
+        }
+      }
+    });
+    return () => { try { if (chartInst.current) chartInst.current.destroy(); } catch (e) {} };
+  }, [view]);
+
+  if (!opts.length || !view) return ce('div', { className: 'fs-14', style: { textAlign: 'center', padding: 60, color: '#94A3B8' } },
+    'No month selected — pick at least one month in the Month filter above.');
+
+  const noDayLabel = upd ? 'Retail date outside month' : 'No day recorded';
+  const exportData = () => {
+    const pct = (l, rr) => (l > 0 ? +(rr / l * 100).toFixed(2) : '');
+    const dateTxt = k => (k % 100 === 0 ? noDayLabel : (k % 100) + ' ' + MONTHS[Math.floor(k / 100) % 100 - 1] + ' ' + Math.floor(k / 10000));
+    const hdr = ['Date', 'Day', 'Leads (created)', 'Retail DMS', 'Retail Call Out'].concat(showO ? ['Retail Other'] : []).concat(['Total Retail', 'L2R%']);
+    const aoa = [hdr];
+    for (const x of view.shown) aoa.push([x.d + ' ' + MONTHS[x.mo - 1] + ' ' + x.yr, x.wd, x.l, x.rd, x.rc].concat(showO ? [x.ro] : []).concat([x.r, +x.l2r.toFixed(2)]));
+    if (view.uL > 0 || view.uR > 0) aoa.push([noDayLabel, '', view.uL, view.nRd, view.nRc].concat(showO ? [view.nRo] : []).concat([view.uR, '']));
+    aoa.push(['∑ Total', '', view.tL, view.tRd, view.tRc].concat(showO ? [view.tRo] : []).concat([view.tR, +view.l2r.toFixed(2)]));
+    // Aggregated breakdowns for the same period, filters and rules (counts only, no lead-level rows)
+    const P = heroRowPreds(filters), ym = heroYm(sel);
+    const inP = k => (rg ? (k >= rgInt[0] && k <= rgInt[1]) : Math.floor(k / 100) === ym);
+    const acc = { mdl: new Map(), src: new Map(), lt: new Map(), st: new Map(), city: new Map(), pm: new Map() };
+    const bump = (m, k, i, v) => { if (!v) return; let e = m.get(k); if (!e) { e = [0, 0, 0, 0]; m.set(k, e); } e[i] += v; };
+    const dims = r => [['mdl', r.model || 'Unknown'], ['src', r.source || 'Unknown'], ['lt', r.lt || 'Unknown'], ['st', r.state || 'Unknown'], ['city', r.city || 'Unknown']];
+    for (const r of (rawJoined || [])) {
+      if (P.okLead(r) && inP(heroLeadKey(r))) for (const [a, v] of dims(r)) bump(acc[a], v, 0, 1);
+      if (!isRetailedLead(r, upd ? 'update' : 'create') || !P.okRet(r) || !inP(heroRetKey(r, upd))) continue;
+      const s = heroRetSplit(r), vals = [showD ? s[0] : 0, showC ? s[1] : 0, showO ? s[2] : 0];
+      for (let i = 0; i < 3; i++) { for (const [a, v] of dims(r)) bump(acc[a], v, i + 1, vals[i]); bump(acc.pm, canonPurMdl(r.purchasedModel || '') || 'Unknown', i + 1, vals[i]); }
+    }
+    const byDim = (title, m, withLeads) => {
+      const rows = [...m.entries()].sort((x, y) => (y[1][0] + y[1][1] + y[1][2] + y[1][3]) - (x[1][0] + x[1][1] + x[1][2] + x[1][3]));
+      const out = [[title].concat(withLeads ? ['Leads'] : []).concat(['Retail DMS', 'Retail Call Out']).concat(showO ? ['Retail Other'] : []).concat(['Total Retail']).concat(withLeads ? ['L2R%'] : [])];
+      const t = [0, 0, 0, 0];
+      const line = (k, v) => { const R = v[1] + v[2] + v[3]; return [k].concat(withLeads ? [v[0]] : []).concat([v[1], v[2]]).concat(showO ? [v[3]] : []).concat([R]).concat(withLeads ? [pct(v[0], R)] : []); };
+      for (const [k, v] of rows) { v.forEach((x, i) => { t[i] += x; }); out.push(line(k, v)); }
+      out.push(line('∑ Total', t));
+      return out;
+    };
+    const setTxt = (s, all) => (s && s.size ? [...s].join(', ') : all);
+    const fl = [['Hero Day on Day export'], [], [rg ? 'Date range' : 'Month', periodTxt],
+      ['Basis', upd ? 'On Update (leads on their creation day; retails on their retail date, within the booking month)' : 'On Create (retails on the creation day of the lead)'],
+      ['Retail type shown', RT === 'dms' ? 'DMS only' : RT === 'co' ? 'Call Out only' : 'All'],
+      ['Lead Type', setTxt(filters.leadTypes, 'All')], ['Source', setTxt(filters.sources, 'All')], ['Model', setTxt(filters.models, 'All')],
+      ['State', setTxt(filters.states, 'All')], ['City', setTxt(filters.cities, 'All')], ['Purchased Model (retails only)', setTxt(filters.purMdls, 'All')],
+      ['Zone', setTxt(filters.zones, 'All')], ['AO', setTxt(filters.aos, 'All')], ['Lead Categorisation', setTxt(filters.webIds, 'All')], [],
+      ['Leads', view.tL], ['Retail DMS', view.tRd], ['Retail Call Out', view.tRc], ['Total Retail', view.tR], ['L2R%', +view.l2r.toFixed(2)], [],
+      ['Note', 'Leads follow every filter except Purchased Model. When a Purchased Model is selected, retails follow it instead of the (enquired) Model filter. Counts only, no lead-level rows.']];
+    const base = (rg ? 'Day on Day range' : 'Day on Day ' + sel.replace("'", ' ')) + (upd ? ' OU' : ' OC');
+    exportXlsx({ 'Filters': fl, [base]: aoa,
+      'By Model': byDim('Model', acc.mdl, true), 'By Source': byDim('Source', acc.src, true), 'By Lead Type': byDim('Lead Type', acc.lt, true),
+      'By State': byDim('State', acc.st, true), 'By City': byDim('City', acc.city, true), 'By Purchased Model': byDim('Purchased Model', acc.pm, false) },
+      'Hero_DayOnDay_' + (rg ? rg[0] + '_to_' + rg[1] : sel.replace("'", '')) + (upd ? '_OnUpdate' : '_OnCreate'));
+  };
+
+  const navBtn = (label, disabled, onClick) => ce('button', { className: 'btn btn-secondary', disabled, onClick,
+    style: { fontSize: 12, padding: '4px 12px', opacity: disabled ? .4 : 1, cursor: disabled ? 'default' : 'pointer' } }, label);
+  const inp = (value, onChange) => ce('input', { type: 'date', value, min: bounds[0], max: bounds[1], onChange: e => onChange(e.target.value),
+    style: { fontSize: 12, padding: '4px 8px', borderRadius: 8, border: '1px solid ' + (rg ? '#EA580C' : '#CBD5E1'), background: '#fff', color: '#0f172a', fontFamily: 'inherit' } });
+  const navCard = withExport => ce('div', { className: 'card', style: { padding: '12px 18px', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+    ce('div', { className: 'fs-10', style: { fontWeight: 700, color: '#94A3B8', textTransform: 'uppercase', letterSpacing: '.06em' } }, 'Month'),
+    navBtn('◀', idx >= opts.length - 1, () => pickMonth(opts[idx + 1])),
+    ce('select', { value: sel, onChange: e => pickMonth(e.target.value),
+      style: { fontSize: 13, fontWeight: 700, padding: '5px 10px', borderRadius: 8, border: '1px solid #CBD5E1', background: '#fff', color: '#0f172a', fontFamily: 'inherit' } },
+      opts.map(m => ce('option', { key: m, value: m }, m))),
+    navBtn('▶', idx <= 0, () => pickMonth(opts[idx - 1])),
+    ce('div', { className: 'fs-10', style: { fontWeight: 700, color: '#94A3B8', textTransform: 'uppercase', letterSpacing: '.06em', marginLeft: 14 } }, 'Date range'),
+    inp(rangeFrom, setRangeFrom), ce('span', { style: { color: '#94A3B8', fontSize: 12 } }, 'to'), inp(rangeTo, setRangeTo),
+    rg && ce('button', { className: 'btn btn-secondary', onClick: () => { setRangeFrom(''); setRangeTo(''); }, style: { fontSize: 12, padding: '4px 12px' } }, 'Clear range'),
+    ce('div', { style: { marginLeft: 'auto' } }, withExport && heroCanExport() ? ce(ExportBtn, { onClick: exportData }) : null));
+  const noteBar = ce('div', { style: { fontSize: 12, color: '#64748B', marginBottom: 14, padding: '8px 12px', background: '#F8FAFC', borderRadius: 8, border: '1px solid #E2E8F0' } },
+    (upd ? '📅 On Update: leads are counted on the day they were created; retails on their retail date, in their booking month, so the month total matches the Overview. '
+         : '📅 On Create: leads are counted on the day they were created and their retails (booked within 2 months) on that same creation day, so recent days keep converting. ') +
+    'All filters apply. Purchased Model only affects retails; when it is selected retails follow it instead of the Model filter.');
+
+  if (view.last === 0) return ce('div', { className: 'fade-up' }, noteBar, navCard(false),
+    heroEmpty('🔎', 'No leads for this selection in ' + periodTxt, 'Try widening the filters.'));
+
+  const KPIs = [
+    { label: rg ? 'Leads (selected range)' : 'Leads (month to date)', value: Nf(view.tL), sub: view.last + ' day' + (view.last === 1 ? '' : 's') + ' of data', color: '#003087', dl: view.cmp && heroFmtDelta(view.cmp.leads, '%') },
+    { label: upd ? 'Retails (by retail date)' : 'Retails (of leads created)', value: Nf(view.tR), sub: 'DMS ' + Nf(view.tRd) + ' · Call Out ' + Nf(view.tRc) + (showO ? ' · Other ' + Nf(view.tRo) : ''), color: '#EA580C', dl: view.cmp && heroFmtDelta(view.cmp.retails, '%') },
+    { label: 'L2R %', value: view.l2r.toFixed(1) + '%', sub: 'Retails ÷ Leads', color: '#F5A623', dl: view.cmp && heroFmtDelta(view.cmp.l2r, ' pp') },
+    { label: 'Avg leads / day', value: Nf(Math.round(view.avgL)), sub: 'over days with data', color: '#7C3AED', dl: view.cmp && heroFmtDelta(view.cmp.avg, '%') },
+    { label: 'Peak day', value: view.peak ? Nf(view.peak.l) : '—', sub: view.peak ? view.peak.d + ' ' + MONTHS[view.peak.mo - 1] + ' (' + view.peak.wd + ')' : '', color: '#059669', dl: view.cmp && heroFmtDelta(view.cmp.peak, '%') },
+  ];
+  const tdR = (v, color) => ce('td', { style: { color, fontWeight: 700 } }, Nf(v));
+
+  return ce('div', { className: 'fade-up' },
+    noteBar, navCard(true),
+    ce('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(175px,1fr))', gap: 10, marginBottom: 20 } },
+      KPIs.map((k, i) => ce('div', { key: i, className: 'kpi' },
+        ce('div', { style: { position: 'absolute', top: 0, left: 0, right: 0, height: 3, background: k.color, borderRadius: '12px 12px 0 0' } }),
+        ce('div', { className: 'kpi-label' }, k.label),
+        ce('div', { className: 'kpi-value' + (k.value.length > 7 ? ' kpi-long' : ''), style: { color: k.color } }, k.value),
+        ce('div', { className: 'kpi-sub', style: { color: k.color } }, k.sub),
+        k.dl && ce('div', { style: { marginTop: 5, fontSize: 11, fontWeight: 700, color: k.dl.up ? '#059669' : '#DC2626' } },
+          k.dl.txt, ce('span', { style: { fontWeight: 500, color: '#94A3B8' } }, ' vs ' + view.cmp.label))))),
+    ce('div', { className: 'card', style: { padding: '16px 18px', marginBottom: 14 } },
+      ce('div', { className: 'section-title' }, 'Day-on-Day — ' + periodTxt + ': Leads, Retails (DMS / Call Out) & L2R%' + (upd ? ' · On Update' : ' · On Create')),
+      ce('div', { style: { height: 300, position: 'relative' } }, ce('canvas', { ref: chartRef }))),
+    ce('div', { className: 'card', style: { padding: '16px 18px', marginBottom: 14 } },
+      ce('div', { className: 'section-title' }, 'Daily detail — ' + periodTxt),
+      ce('div', { className: 'scroll-x' },
+        ce('table', null,
+          ce('thead', null, ce('tr', null,
+            ce('th', { className: 'left', style: { minWidth: 130 } }, 'Date'), ce('th', null, 'Leads'),
+            ce('th', { style: { color: '#EA580C' } }, 'Retail DMS'), ce('th', { style: { color: '#7C3AED' } }, 'Retail Call Out'),
+            showO && ce('th', null, 'Retail Other'), ce('th', null, 'Total Retail'), ce('th', null, 'L2R%'))),
+          ce('tbody', null,
+            ...view.shown.map(x => ce('tr', { key: x.yr + '-' + x.mo + '-' + x.d },
+              ce('td', { className: 'label' }, x.d + ' ' + MONTHS[x.mo - 1] + (rg ? ' ' + x.yr : '') + ', ' + x.wd),
+              ce('td', null, Nf(x.l)), tdR(x.rd, '#EA580C'), tdR(x.rc, '#7C3AED'), showO && tdR(x.ro, '#64748B'),
+              ce('td', { style: { fontWeight: 700 } }, Nf(x.r)), ce('td', null, x.l > 0 ? Pf(x.l2r) : '—'))),
+            (view.uL > 0 || view.uR > 0) && ce('tr', { key: 'noday' },
+              ce('td', { className: 'label', style: { color: '#94A3B8' } }, noDayLabel),
+              ce('td', null, Nf(view.uL)), tdR(view.nRd, '#EA580C'), tdR(view.nRc, '#7C3AED'), showO && tdR(view.nRo, '#64748B'),
+              ce('td', { style: { fontWeight: 700 } }, Nf(view.uR)), ce('td', null, '—')),
+            ce('tr', { className: 'total-row' },
+              ce('td', { className: 'label' }, '∑ Total'), ce('td', null, Nf(view.tL)), tdR(view.tRd, '#EA580C'), tdR(view.tRc, '#7C3AED'),
+              showO && tdR(view.tRo, '#64748B'), ce('td', null, Nf(view.tR)), ce('td', null, Pf(view.l2r)))))),
+      (view.uL > 0 || view.uR > 0) && ce('div', { style: { marginTop: 8, fontSize: 11, color: '#94A3B8' } },
+        upd ? '"' + noDayLabel + '" holds retails credited to this month (performance month) whose retail date falls in another month or is missing, plus leads without a usable creation date. They are in the total so the month ties to the Overview.'
+            : '"No day recorded" holds leads (and their retails) without a usable creation date; they are in the total so the month ties to the Overview.')));
+});
+
+/* ── MODEL MONTH-ON-MONTH ───────────────────────────────────────────── */
+// Leads by enquired model; retails by purchased model (as in Hero's Model Performance tab), 1 per retailed lead.
+const HeroModelMoMTab = React.memo(function HeroModelMoMTab({ rawJoined, filters, months, RT, leadsMode }) {
+  const upd = leadsMode === 'update';
+  const ms = useMemo(() => (months || []).filter(m => m && m !== '\x00'), [months]);
+  const rows = useMemo(() => {
+    const P = heroRowPreds(filters), mset = new Set(ms);
+    const has = s => !!(s && s.size);
+    const okRet = r => P.base(r) && (!has(filters.purMdls) || filters.purMdls.has(canonPurMdl(r.purchasedModel || '')));
+    const acc = new Map();
+    const bump = (mdl, mon, l, r) => { let m = acc.get(mdl); if (!m) { m = new Map(); acc.set(mdl, m); } const c = m.get(mon) || [0, 0]; c[0] += l; c[1] += r; m.set(mon, c); };
+    for (const r of (rawJoined || [])) {
+      if (mset.has(r.lead_month) && P.okLead(r)) bump(r.model || 'Unknown', r.lead_month, 1, 0);
+      if (!isRetailedLead(r, upd ? 'update' : 'create') || !okRet(r)) continue;
+      const mon = upd ? r.booking_month : r.lead_month;
+      if (!mset.has(mon)) continue;
+      const v = RT === 'dms' ? (r.callType === 'dms' ? 1 : 0) : RT === 'co' ? (r.callType === 'co' ? 1 : 0) : 1;
+      if (v) bump(canonPurMdl(r.purchasedModel || '') || 'Unknown', mon, 0, v);
+    }
+    const out = [];
+    for (const [mdl, mmap] of acc) { let tL = 0, tR = 0; for (const v of mmap.values()) { tL += v[0]; tR += v[1]; } out.push({ mdl, mmap, tL, tR }); }
+    out.sort((a, b) => b.tL - a.tL || b.tR - a.tR);
+    return out;
+  }, [rawJoined, filters, ms, RT, upd]);
+  const grand = useMemo(() => { const g = new Map(); for (const { mmap } of rows) for (const [m, v] of mmap) { const c = g.get(m) || [0, 0]; c[0] += v[0]; c[1] += v[1]; g.set(m, c); } return g; }, [rows]);
+
+  if (!ms.length) return ce('div', { className: 'fs-13', style: { textAlign: 'center', padding: 40, color: '#94A3B8' } }, 'No months to display.');
+  if (!rows.length) return ce('div', { className: 'fs-13', style: { textAlign: 'center', padding: 40, color: '#94A3B8' } }, 'No data for the selected filters.');
+  const cellL2R = (l, r) => (!l ? ce('span', { className: 'badge-gray' }, '—') : l2rBadge(r / l * 100));
+  let TL = 0, TR = 0; for (const v of grand.values()) { TL += v[0]; TR += v[1]; }
+  const exportData = () => {
+    const aoa = [['Model'].concat(ms.flatMap(m => [m + ' Leads', m + ' Retail', m + ' L2R%'])).concat(['Total Leads', 'Total Retail', 'Total L2R%'])];
+    const line = (name, get, tl, tr) => [name].concat(ms.flatMap(m => { const [l, r] = get(m); return [l, r, l > 0 ? +(r / l * 100).toFixed(2) : '']; })).concat([tl, tr, tl > 0 ? +(tr / tl * 100).toFixed(2) : '']);
+    rows.forEach(x => aoa.push(line(x.mdl, m => x.mmap.get(m) || [0, 0], x.tL, x.tR)));
+    aoa.push(line('Grand Total', m => grand.get(m) || [0, 0], TL, TR));
+    exportXlsx({ 'Model MoM': aoa }, 'Hero_Model_MoM' + (upd ? '_OnUpdate' : '_OnCreate'));
+  };
+  const B = '2px solid #FDBA74';
+  return ce('div', { className: 'fade-up' },
+    ce(SummaryBar, { kpis: [
+      { label: 'Total Leads', value: Nf(TL) }, { label: 'Total Retail', value: Nf(TR), accent: '#EA580C' },
+      { label: 'Overall L2R%', value: TL > 0 ? (TR / TL * 100).toFixed(1) + '%' : '—', accent: '#D97706' },
+      { label: 'Models', value: rows.length }, { label: 'Months', value: ms.length }] }),
+    ce('div', { className: 'card', style: { padding: '16px 18px' } },
+      ce('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 } },
+        ce('div', { className: 'section-title', style: { flex: 1, marginBottom: 0 } }, 'Model month-on-month — Leads × Retail × L2R% (' + (upd ? 'On Update' : 'On Create') + ')'),
+        heroCanExport() && ce(ExportBtn, { onClick: exportData })),
+      ce('div', { className: 'scroll-x' },
+        ce('table', null,
+          ce('thead', null,
+            ce('tr', null,
+              ce('th', { rowSpan: 2, className: 'left', style: { minWidth: 150, position: 'sticky', left: 0, zIndex: 3, verticalAlign: 'middle' } }, 'Model'),
+              ...ms.map(m => ce('th', { key: m, colSpan: 3, style: { textAlign: 'center', borderLeft: B } }, m.toUpperCase()))),
+            ce('tr', null, ...ms.flatMap(m => [
+              ce('th', { key: m + 'l', className: 'sub', style: { borderLeft: B } }, 'Leads'), ce('th', { key: m + 'r', className: 'sub' }, 'Retail'), ce('th', { key: m + 'p', className: 'sub' }, 'L2R%')]))),
+          ce('tbody', null,
+            ...rows.map(({ mdl, mmap }) => ce('tr', { key: mdl }, ce('td', { className: 'label' }, mdl),
+              ...ms.flatMap(m => { const [l, r] = mmap.get(m) || [0, 0]; return [
+                ce('td', { key: m + 'l', style: { borderLeft: '2px solid #E2E8F0' } }, l > 0 ? Nf(l) : '—'),
+                ce('td', { key: m + 'r', style: { color: '#EA580C', fontWeight: 700 } }, r > 0 ? Nf(r) : '—'),
+                ce('td', { key: m + 'p' }, cellL2R(l, r))]; }))),
+            ce('tr', { className: 'total-row' }, ce('td', { className: 'label' }, '∑ Grand Total'),
+              ...ms.flatMap(m => { const [l, r] = grand.get(m) || [0, 0]; return [
+                ce('td', { key: m + 'l', style: { fontWeight: 700 } }, l > 0 ? Nf(l) : '—'),
+                ce('td', { key: m + 'r', style: { fontWeight: 800 } }, r > 0 ? Nf(r) : '—'),
+                ce('td', { key: m + 'p' }, cellL2R(l, r))]; }))))),
+      ce('div', { className: 'fs-10', style: { color: '#64748B', marginTop: 8 } },
+        'Leads are counted on the enquired model, retails on the purchased model (as in Model Performance), one per retailed lead. ' +
+        (upd ? 'On Update: retails sit in their booking month.' : 'On Create: retails sit in the lead month (booked within 2 months).') +
+        ' The Model filter applies to leads; Purch. Model to retails.')));
+});
+
+/* ── STATUS FUNNEL ──────────────────────────────────────────────────── */
+const HeroStatusFunnelTab = React.memo(function HeroStatusFunnelTab({ rawJoined, filters, months }) {
+  const [search, setSearch] = useState('');
+  const [sortCol, setSortCol] = useState('count');
+  const [sortDir, setSortDir] = useState(-1);
+  const tableRows = useMemo(() => {
+    const P = heroRowPreds(filters), mset = new Set(months || []);
+    const acc = new Map(); let total = 0;
+    for (const r of (rawJoined || [])) {
+      if (!mset.has(r.lead_month) || !P.okLead(r)) continue;
+      const s = (r.statusName || '').trim() || '(blank)';
+      acc.set(s, (acc.get(s) || 0) + 1); total++;
+    }
+    return [...acc].map(([status, count]) => ({ status, count, pct: total ? count / total * 100 : 0 }));
+  }, [rawJoined, filters, months]);
+  const displayRows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const rows = q ? tableRows.filter(r => r.status.toLowerCase().includes(q)) : tableRows;
+    return [...rows].sort((a, b) => { const av = a[sortCol], bv = b[sortCol]; return typeof av === 'number' ? sortDir * (av - bv) : sortDir * String(av).localeCompare(String(bv)); });
+  }, [tableRows, search, sortCol, sortDir]);
+  const thSort = (col, label) => { const on = sortCol === col; return ce('th', { className: col === 'status' ? 'grp-toggle left' : 'grp-toggle',
+    style: { cursor: 'pointer', userSelect: 'none' }, onClick: () => { if (on) setSortDir(d => -d); else { setSortCol(col); setSortDir(col === 'status' ? 1 : -1); } } },
+    label + (on ? (sortDir === -1 ? ' ↓' : ' ↑') : ' ↕')); };
+  const totalLeads = displayRows.reduce((a, r) => a + r.count, 0);
+  const exportData = () => exportXlsx({ 'Status Funnel': [['Status', 'Leads', '% of Total']].concat(displayRows.map(r => [r.status, r.count, +r.pct.toFixed(2)])).concat([['Total', totalLeads, '']]) }, 'Hero_Status_Funnel');
+  return ce('div', { className: 'fade-up' },
+    ce('div', { className: 'card', style: { padding: '14px 18px', marginBottom: 12, borderTop: '3px solid #EA580C', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 } },
+      ce('div', { className: 'fs-14', style: { fontWeight: 800, color: '#0f172a' } }, 'LMS Status Funnel'),
+      ce('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+        ce('input', { type: 'text', placeholder: 'Search status…', value: search, onChange: e => setSearch(e.target.value),
+          style: { padding: '5px 12px', border: '1px solid #CBD5E1', borderRadius: 20, fontSize: 'calc(11px * var(--dashboard-font-scale))', fontFamily: 'inherit', outline: 'none', width: 200 } }),
+        ce('div', { className: 'fs-10', style: { color: '#64748B', fontFamily: 'DM Mono,monospace' } }, Nf(displayRows.length) + ' status' + (displayRows.length !== 1 ? 'es' : '')),
+        heroCanExport() && ce(ExportBtn, { onClick: exportData }))),
+    ce(SummaryBar, { kpis: [{ label: 'Statuses', value: Nf(displayRows.length) }, { label: 'Leads', value: Nf(totalLeads), accent: '#003087' }] }),
+    ce('div', { className: 'card', style: { padding: 0, overflow: 'hidden' } },
+      ce('div', { className: 'scroll-x' },
+        ce('table', null,
+          ce('thead', null, ce('tr', null, thSort('status', 'Status'), thSort('count', 'Leads'), thSort('pct', '% of Total'))),
+          ce('tbody', null,
+            displayRows.length === 0
+              ? ce('tr', null, ce('td', { colSpan: 3, style: { textAlign: 'center', padding: 40, color: '#94A3B8' } }, search ? 'No statuses match "' + search + '".' : 'No data for the selected filters.'))
+              : displayRows.map(r => ce('tr', { key: r.status },
+                  ce('td', { className: 'label', style: { minWidth: 220 } }, r.status),
+                  ce('td', { style: { fontWeight: 600 } }, Nf(r.count)),
+                  ce('td', null, ce('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                    ce('div', { style: { flex: 1, height: 6, borderRadius: 3, background: '#E2E8F0', overflow: 'hidden', maxWidth: 120 } },
+                      ce('div', { style: { width: r.pct.toFixed(1) + '%', height: '100%', background: '#EA580C' } })),
+                    ce('span', { className: 'fs-10', style: { color: '#64748B', fontFamily: 'DM Mono,monospace' } }, r.pct.toFixed(1) + '%')))))))),
+      ce('div', { className: 'fs-10', style: { color: '#64748B', padding: '8px 14px' } }, 'Status_Name from the lead master, by lead month. Lead filters apply (Purch. Model does not).')));
+});
+
+/* ── RETAIL AGEING (On Create only) ─────────────────────────────────── */
+const HeroRetailAgeingTab = React.memo(function HeroRetailAgeingTab({ rawJoined, filters, months, RT, leadsMode }) {
+  const AB = ['0–7 days', '8–14 days', '15–30 days', '30+ days'];
+  const AB_COLORS = ['#16a34a', '#d97706', '#ea580c', '#dc2626'], AB_BG = ['#f0fdf4', '#fffbeb', '#fff7ed', '#fef2f2'], PCT_HDR_BG = ['#bbf7d0', '#fde68a', '#fed7aa', '#fecaca'];
+  const res = useMemo(() => {
+    const P = heroRowPreds(filters), mset = new Set(months || []);
+    const meta = { valid: 0, noRd: 0, noCd: 0, neg: 0, total: 0 };
+    const all = new Map(), byM = new Map();
+    for (const r of (rawJoined || [])) {
+      if (!mset.has(r.lead_month) || !isRetailedLead(r, 'create') || !P.okRet(r)) continue;
+      const v = heroRtVal(r, RT); if (!v) continue;
+      meta.total += v;
+      const lk = heroDayKey(r.leadDate), rk = heroDayKey(r.retailDate);
+      if (!rk) { meta.noRd += v; continue; }
+      if (!lk) { meta.noCd += v; continue; }
+      const age = Math.round(heroDaySerial(rk) - heroDaySerial(lk));
+      if (age < 0) { meta.neg += v; continue; }
+      meta.valid += v;
+      const b = age <= 7 ? 0 : age <= 14 ? 1 : age <= 30 ? 2 : 3, mdl = r.model || 'Unknown';
+      for (const m of [all, (byM.get(r.lead_month) || byM.set(r.lead_month, new Map()).get(r.lead_month))]) {
+        let e = m.get(mdl); if (!e) { e = [0, 0, 0, 0]; m.set(mdl, e); } e[b] += v;
+      }
+    }
+    const fin = m => { const sorted = [...m.entries()].sort((a, b) => b[1].reduce((s, x) => s + x, 0) - a[1].reduce((s, x) => s + x, 0));
+      const g = [0, 0, 0, 0]; sorted.forEach(([, b]) => b.forEach((x, i) => { g[i] += x; })); return { sorted, g, gt: g.reduce((s, x) => s + x, 0) }; };
+    const monthly = [...byM.keys()].sort((a, b) => heroMonthOrder(b) - heroMonthOrder(a)).map(m => ({ month: m, ...fin(byM.get(m)) })).filter(d => d.gt > 0);
+    return { meta, summary: fin(all), monthly };
+  }, [rawJoined, filters, months, RT]);
+
+  if (leadsMode !== 'create') return ce('div', { className: 'fade-up' },
+    heroEmpty('⚠', 'Retail Ageing — On Create mode only', 'Switch to On Create using the toggle above to view ageing data.'));
+  const pctStr = (p, t) => (t > 0 && p > 0 ? (p * 100 / t).toFixed(1) + '%' : '—');
+  const cell = (val, bg, extra) => ce('td', { style: { textAlign: 'center', padding: '7px 8px', background: bg, border: '1px solid #E2E8F0', fontFamily: "'DM Mono',monospace", fontSize: 'calc(12px * var(--dashboard-font-scale))', ...extra } }, val);
+  const th = (txt, bg, extra) => ce('th', { style: { background: bg, color: '#fff', textAlign: 'center', padding: '6px 10px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.03em', fontSize: 'calc(9.5px * var(--dashboard-font-scale))', border: '1px solid rgba(255,255,255,.15)', ...extra } }, txt);
+  const grid = (title, d) => !d.gt ? null : ce('div', { key: title, className: 'card', style: { padding: '16px 18px', marginBottom: 14, borderTop: '3px solid #9A3412' } },
+    ce('div', { className: 'section-title', style: { marginBottom: 12 } }, title),
+    ce('div', { style: { overflowX: 'auto' } },
+      ce('table', { style: { borderCollapse: 'collapse', width: '100%' } },
+        ce('thead', null,
+          ce('tr', null, th('Model', '#7C2D12', { textAlign: 'left', minWidth: 160, position: 'sticky', left: 0, zIndex: 3 }),
+            ...AB.map((l, i) => ce('th', { key: i, colSpan: 2, style: { background: AB_COLORS[i], color: '#fff', textAlign: 'center', padding: '6px 10px', fontWeight: 700, textTransform: 'uppercase', fontSize: 'calc(9.5px * var(--dashboard-font-scale))', border: '1px solid rgba(255,255,255,.15)' } }, l)),
+            th('Total', '#334155', { minWidth: 70 })),
+          ce('tr', null, ce('th', { style: { background: '#7C2D12', position: 'sticky', left: 0 } }),
+            ...AB.flatMap((_, i) => [
+              ce('th', { key: 'r' + i, style: { background: AB_COLORS[i], color: 'rgba(255,255,255,.85)', textAlign: 'center', fontSize: 'calc(8px * var(--dashboard-font-scale))', padding: '5px 8px' } }, 'Retail'),
+              ce('th', { key: 'p' + i, style: { background: PCT_HDR_BG[i], color: '#374151', textAlign: 'center', fontSize: 'calc(8px * var(--dashboard-font-scale))', padding: '5px 6px' } }, '% Contrib.')]),
+            ce('th', { style: { background: '#334155' } }))),
+        ce('tbody', null,
+          ...d.sorted.map(([mdl, b]) => { const t = b.reduce((s, x) => s + x, 0); return ce('tr', { key: mdl },
+            ce('td', { style: { padding: '6px 12px', fontWeight: 600, background: '#fff', border: '1px solid #E2E8F0', position: 'sticky', left: 0, zIndex: 1, fontSize: 'calc(12px * var(--dashboard-font-scale))' } }, mdl),
+            ...b.flatMap((v, i) => [cell(v || '—', AB_BG[i], { fontWeight: 700, color: v ? '#0f172a' : '#CBD5E1' }), cell(pctStr(v, t), '#fff', { fontSize: 'calc(10px * var(--dashboard-font-scale))', color: '#475569' })]),
+            cell(t || '—', '#F8FAFC', { fontWeight: 700 })); }),
+          ce('tr', { key: 'g' },
+            ce('td', { style: { padding: '8px 12px', fontWeight: 700, color: '#fff', background: '#7C2D12', position: 'sticky', left: 0, zIndex: 1 } }, 'Grand Total'),
+            ...d.g.flatMap((v, i) => [cell(v || '—', AB_COLORS[i], { fontWeight: 700, color: '#fff' }), cell(pctStr(v, d.gt), PCT_HDR_BG[i], { fontWeight: 600, fontSize: 'calc(10px * var(--dashboard-font-scale))' })]),
+            cell(d.gt, '#334155', { fontWeight: 700, color: '#fff' }))))));
+  const exportData = () => {
+    const sh = d => [['Model'].concat(AB.flatMap(l => [l, l + ' %'])).concat(['Total'])].concat(
+      d.sorted.map(([m, b]) => { const t = b.reduce((s, x) => s + x, 0); return [m].concat(b.flatMap(v => [v, t ? +(v / t * 100).toFixed(1) : ''])).concat([t]); }),
+      [['Grand Total'].concat(d.g.flatMap(v => [v, d.gt ? +(v / d.gt * 100).toFixed(1) : ''])).concat([d.gt])]);
+    const sheets = { 'Summary': sh(res.summary) };
+    res.monthly.forEach(d => { sheets[d.month.replace("'", ' ')] = sh(d); });
+    exportXlsx(sheets, 'Hero_Retail_Ageing');
+  };
+  const m = res.meta;
+  return ce('div', { className: 'fade-up' },
+    ce('div', { className: 'card fs-115', style: { padding: '10px 16px', marginBottom: 12, display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap' } },
+      ce('span', { style: { fontWeight: 700, color: '#334155' } }, 'Coverage:'),
+      ce('span', { style: { color: '#059669' } }, '✓ ' + Nf(m.valid) + ' with both dates'),
+      ce('span', { style: { color: '#94A3B8' } }, '· no retail date: ' + Nf(m.noRd)),
+      ce('span', { style: { color: '#94A3B8' } }, '· no lead date: ' + Nf(m.noCd)),
+      m.neg > 0 && ce('span', { style: { color: '#DC2626' } }, '· retail before lead: ' + Nf(m.neg)),
+      ce('span', { className: 'fs-105', style: { color: '#94A3B8' } }, '(total retails: ' + Nf(m.total) + ')'),
+      ce('div', { style: { marginLeft: 'auto' } }, heroCanExport() && res.summary.gt > 0 ? ce(ExportBtn, { onClick: exportData }) : null)),
+    res.summary.gt === 0 && ce('div', { className: 'card fs-13', style: { padding: 24, textAlign: 'center', color: '#94A3B8' } }, 'No ageing data for the selected filters.'),
+    grid('Retail Ageing — Summary (days from lead creation to retail, selected months)', res.summary),
+    ...res.monthly.map(d => grid('Retail Ageing — ' + d.month, d)));
+});
+
+/* ── LEAD → RETAIL TAT (admins) ─────────────────────────────────────── */
+const HeroTatTab = React.memo(function HeroTatTab({ rawJoined, filters, months, RT }) {
+  const CAP = 11;
+  const opts = useMemo(() => (months || []).filter(m => m && m !== '\x00'), [months]);
+  const [sel, setSel] = useState(opts[0] || '');
+  useEffect(() => { if (opts.length && !opts.includes(sel)) setSel(opts[0]); }, [opts]);
+  const [showDays, setShowDays] = useState(false);
+
+  const summary = useMemo(() => {
+    if (!opts.length) return null;
+    const P = heroRowPreds(filters), mset = new Set(opts);
+    const L = new Map(), K = new Map(), ST = new Map(); let kmax = 0;
+    const newST = () => ({ n: 0, sum: 0, w7: 0, hist: new Map(), noDate: 0 });
+    for (const r of (rawJoined || [])) {
+      const m = r.lead_month;
+      if (!mset.has(m)) continue;
+      if (P.okLead(r)) L.set(m, (L.get(m) || 0) + 1);
+      if (!isRetailedLead(r, 'update') || !P.okRet(r)) continue;
+      const v = heroRtVal(r, RT); if (!v) continue;
+      const k = Math.min(CAP, Math.max(0, heroMonthOrder(r.booking_month) - heroMonthOrder(m)));
+      let a = K.get(m); if (!a) { a = new Array(CAP + 1).fill(0); K.set(m, a); } a[k] += v; if (k > kmax) kmax = k;
+      let e = ST.get(m); if (!e) { e = newST(); ST.set(m, e); }
+      const lk = heroDayKey(r.leadDate), rk = heroDayKey(r.retailDate);
+      const t = (lk && rk) ? Math.round(heroDaySerial(rk) - heroDaySerial(lk)) : -1;
+      if (t < 0) { e.noDate += v; continue; }
+      e.n += v; e.sum += t * v; if (t <= 7) e.w7 += v; e.hist.set(t, (e.hist.get(t) || 0) + v);
+    }
+    const finish = e => { if (!e || !e.n) return null; const keys = [...e.hist.keys()].sort((a, b) => a - b);
+      const at = q => { let c = 0; for (const k of keys) { c += e.hist.get(k); if (c >= q * e.n) return k; } return keys[keys.length - 1]; };
+      return { n: e.n, avg: e.sum / e.n, med: at(0.5), p90: at(0.9), w7: e.w7 / e.n * 100, noDate: e.noDate }; };
+    const rows = [];
+    opts.forEach(m => { const leads = L.get(m) || 0, ks = K.get(m) || new Array(CAP + 1).fill(0), ret = ks.reduce((s, v) => s + v, 0);
+      if (leads || ret) rows.push({ m, leads, ret, open: Math.max(0, leads - ret), conv: leads > 0 ? ret / leads * 100 : 0, ks, st: finish(ST.get(m)) }); });
+    const g = newST(); for (const e of ST.values()) { g.n += e.n; g.sum += e.sum; g.w7 += e.w7; g.noDate += e.noDate; for (const [t, c] of e.hist) g.hist.set(t, (g.hist.get(t) || 0) + c); }
+    const tl = rows.reduce((s, r) => s + r.leads, 0), tr = rows.reduce((s, r) => s + r.ret, 0);
+    return { rows, kmax, total: { leads: tl, ret: tr, conv: tl > 0 ? tr / tl * 100 : 0 }, overall: finish(g) };
+  }, [rawJoined, filters, opts, RT]);
+
+  const mat = useMemo(() => {
+    const ym = heroYm(sel);
+    if (!ym) return null;
+    const dim = new Date(Math.floor(ym / 100), ym % 100, 0).getDate();
+    const P = heroRowPreds(filters);
+    const rows = Array.from({ length: dim + 1 }, () => ({ L: 0, cells: new Array(dim).fill(0), later: 0, nod: 0 }));
+    for (const r of (rawJoined || [])) {
+      if (r.lead_month !== sel) continue;
+      const lk = heroLeadKey(r), d = lk % 100;
+      if (P.okLead(r)) rows[d].L++;
+      if (!isRetailedLead(r, 'update') || !P.okRet(r)) continue;
+      const v = heroRtVal(r, RT); if (!v) continue;
+      const row = rows[d], rk = heroDayKey(r.retailDate), rym = Math.floor(rk / 100);
+      if (!rk || rym < ym) row.nod += v; else if (rym === ym) row.cells[rk % 100 - 1] += v; else row.later += v;
+    }
+    let max = 0, tL = 0, tLater = 0, tNod = 0; const colTot = new Array(dim).fill(0);
+    rows.forEach(r => { r.ret = r.cells.reduce((s, v) => s + v, 0) + r.later + r.nod; r.cells.forEach((v, c) => { if (v > max) max = v; colTot[c] += v; }); tL += r.L; tLater += r.later; tNod += r.nod; });
+    return { dim, ym, rows, max, colTot, tL, tLater, tNod, tRet: rows.reduce((s, r) => s + r.ret, 0), showNoDay: !!(rows[0].L || rows[0].ret) };
+  }, [sel, rawJoined, filters, RT]);
+
+  if (!opts.length || !summary) return ce('div', { className: 'fs-14', style: { textAlign: 'center', padding: 60, color: '#94A3B8' } }, 'No month selected — pick at least one month in the Month filter above.');
+  const kl = k => (k === 0 ? 'Same month' : k === 1 ? 'Next month' : '+' + k + (k === CAP ? ' mo or later' : ' months'));
+  const exportData = () => {
+    const a1 = [['Lead month', 'Leads', 'Retailed', 'Open', 'Conv %', 'Retails with both dates', 'Median days', 'Average days', 'P90 days', 'Within 7 days %',
+      ...Array.from({ length: summary.kmax + 1 }, (_, k) => 'Retail ' + kl(k))]];
+    summary.rows.forEach(r => a1.push([r.m, r.leads, r.ret, r.open, +r.conv.toFixed(2), r.st ? r.st.n : '', r.st ? r.st.med : '', r.st ? +r.st.avg.toFixed(2) : '', r.st ? r.st.p90 : '', r.st ? +r.st.w7.toFixed(1) : '', ...r.ks.slice(0, summary.kmax + 1)]));
+    const sheets = { 'Lead to retail TAT': a1 };
+    if (mat) {
+      const a2 = [['Lead day', 'Leads', 'Retailed', 'Retailed within month', '% within month', ...Array.from({ length: mat.dim }, (_, i) => 'Retail day ' + (i + 1)), 'Retailed later months', '% later months', 'No retail date']];
+      mat.rows.forEach((r, d) => { if (!(r.L || r.ret)) return; const w = r.ret - r.later - r.nod; a2.push([d === 0 ? 'No day recorded' : d, r.L, r.ret, w, r.L > 0 ? +(w / r.L * 100).toFixed(2) : '', ...r.cells, r.later, r.L > 0 ? +(r.later / r.L * 100).toFixed(2) : '', r.nod]); });
+      const w = mat.tRet - mat.tLater - mat.tNod;
+      a2.push(['Total', mat.tL, mat.tRet, w, mat.tL > 0 ? +(w / mat.tL * 100).toFixed(2) : '', ...mat.colTot, mat.tLater, mat.tL > 0 ? +(mat.tLater / mat.tL * 100).toFixed(2) : '', mat.tNod]);
+      sheets['Matrix ' + sel.replace("'", ' ')] = a2;
+    }
+    exportXlsx(sheets, 'Hero_Lead_TAT');
+  };
+  const FS = 'var(--dashboard-font-scale)';
+  const th = extra => ({ background: '#7C2D12', color: '#fff', padding: '7px 8px', fontWeight: 700, fontSize: 'calc(10px * ' + FS + ')', textTransform: 'uppercase', letterSpacing: '0.03em', border: '1px solid rgba(255,255,255,.15)', textAlign: 'center', whiteSpace: 'nowrap', ...extra });
+  const td = extra => ({ padding: '6px 8px', border: '1px solid #E2E8F0', textAlign: 'center', fontFamily: "'DM Mono',monospace", fontSize: 'calc(12px * ' + FS + ')', ...extra });
+  const dash = '—', dAvg = v => (v == null ? dash : v.toFixed(1) + ' d'), dInt = v => (v == null ? dash : v + ' d');
+  const kpi = (label, val, color) => ce('div', { style: { flex: '1 1 130px', padding: '10px 14px', background: '#F8FAFC', borderRadius: 10, border: '1px solid #E2E8F0' } },
+    ce('div', { style: { fontSize: 'calc(10px * ' + FS + ')', fontWeight: 700, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em' } }, label),
+    ce('div', { style: { fontSize: 'calc(20px * ' + FS + ')', fontWeight: 700, color: color || '#0f172a', fontFamily: "'DM Mono',monospace", marginTop: 2 } }, val));
+  const ov = summary.overall, kCols = Array.from({ length: summary.kmax + 1 }, (_, k) => k);
+  const sub = (v, den) => ce('div', null, ce('div', { style: { fontWeight: 700 } }, Nf(v)), ce('div', { style: { fontSize: 'calc(10px * ' + FS + ')', color: '#475569' } }, den > 0 ? (v / den * 100).toFixed(1) + '%' : ''));
+  const summaryTable = ce('div', { style: { overflowX: 'auto' } },
+    ce('table', { style: { borderCollapse: 'collapse', width: '100%' } },
+      ce('thead', null,
+        ce('tr', null,
+          ce('th', { rowSpan: 2, style: th({ textAlign: 'left', position: 'sticky', left: 0, zIndex: 3, minWidth: 90 }) }, 'Lead month'),
+          ...['Leads', 'Retailed', 'Open', 'Conv %'].map(t => ce('th', { key: t, rowSpan: 2, style: th() }, t)),
+          ce('th', { colSpan: 4, style: th({ background: '#B91C1C' }) }, 'Days from lead to retail'),
+          ce('th', { colSpan: kCols.length, style: th({ background: '#0F766E' }) }, 'Retails by retail month (count, % of leads)')),
+        ce('tr', null, ...['Median', 'Average', '90th pct', 'Within 7 d'].map(t => ce('th', { key: t, style: th({ background: '#B91C1C' }) }, t)),
+          ...kCols.map(k => ce('th', { key: k, style: th({ background: '#0F766E' }) }, kl(k))))),
+      ce('tbody', null,
+        ...summary.rows.map((r, i) => { const bg = i % 2 ? '#F8FAFC' : '#fff', c = r.st ? '#0f172a' : '#CBD5E1'; return ce('tr', { key: r.m, style: { background: bg } },
+          ce('td', { style: td({ textAlign: 'left', fontWeight: 700, position: 'sticky', left: 0, background: bg, zIndex: 2 }) }, r.m),
+          ce('td', { style: td() }, Nf(r.leads)), ce('td', { style: td({ fontWeight: 700 }) }, Nf(r.ret)), ce('td', { style: td({ color: '#64748B' }) }, r.open ? Nf(r.open) : dash),
+          ce('td', { style: td({ fontWeight: 700, color: '#B91C1C' }) }, r.leads > 0 ? r.conv.toFixed(1) + '%' : dash),
+          ce('td', { style: td({ color: c }), title: r.st ? r.st.n + ' retails with both dates' + (r.st.noDate ? ' (' + r.st.noDate + ' without are left out)' : '') : '' }, r.st ? dInt(r.st.med) : dash),
+          ce('td', { style: td({ color: c }) }, r.st ? dAvg(r.st.avg) : dash), ce('td', { style: td({ color: c }) }, r.st ? dInt(r.st.p90) : dash),
+          ce('td', { style: td({ color: c }) }, r.st ? r.st.w7.toFixed(0) + '%' : dash),
+          ...kCols.map(k => { const v = r.ks[k], a = r.leads > 0 ? Math.min(1, v / r.leads / 0.5) : 0;
+            return ce('td', { key: k, style: td({ background: v ? 'rgba(15,118,110,' + (0.06 + a * 0.5).toFixed(2) + ')' : undefined }) }, v ? sub(v, r.leads) : dash); })); }),
+        ce('tr', { style: { background: '#E2E8F0', fontWeight: 700 } },
+          ce('td', { style: td({ textAlign: 'left', fontWeight: 700, position: 'sticky', left: 0, background: '#E2E8F0', zIndex: 2 }) }, '∑ Total'),
+          ce('td', { style: td({ fontWeight: 700 }) }, Nf(summary.total.leads)), ce('td', { style: td({ fontWeight: 700 }) }, Nf(summary.total.ret)),
+          ce('td', { style: td({ fontWeight: 700 }) }, Nf(Math.max(0, summary.total.leads - summary.total.ret))),
+          ce('td', { style: td({ fontWeight: 700, color: '#B91C1C' }) }, summary.total.conv.toFixed(1) + '%'),
+          ce('td', { style: td({ fontWeight: 700 }) }, ov ? dInt(ov.med) : dash), ce('td', { style: td({ fontWeight: 700 }) }, ov ? dAvg(ov.avg) : dash),
+          ce('td', { style: td({ fontWeight: 700 }) }, ov ? dInt(ov.p90) : dash), ce('td', { style: td({ fontWeight: 700 }) }, ov ? ov.w7.toFixed(0) + '%' : dash),
+          ...kCols.map(k => { const v = summary.rows.reduce((s, r) => s + r.ks[k], 0); return ce('td', { key: k, style: td({ fontWeight: 700 }) }, v ? sub(v, summary.total.leads) : dash); })))));
+
+  let matrixEl;
+  if (!mat) matrixEl = ce('div', { className: 'fs-12', style: { padding: 24, textAlign: 'center', color: '#94A3B8' } }, 'Pick a month.');
+  else {
+    const heat = v => (v ? 'rgba(15,118,110,' + (0.10 + 0.6 * Math.sqrt(v / mat.max)).toFixed(2) + ')' : undefined);
+    const cw = { minWidth: 34, padding: '4px 3px' };
+    let lastDay = 0; mat.rows.forEach((r, d) => { if (d > 0 && (r.L || r.ret)) lastDay = d; });
+    const showRows = mat.rows.map((r, d) => ({ r, d })).filter(x => (x.d === 0 ? mat.showNoDay : x.d <= lastDay));
+    const FW = [78, 72, 78, 92, 76], FL = FW.map((w, i) => FW.slice(0, i).reduce((s, x) => s + x, 0));
+    const fz = (i, bg, extra) => ({ position: 'sticky', left: FL[i], minWidth: FW[i], width: FW[i], maxWidth: FW[i], boxSizing: 'border-box', background: bg, zIndex: 2, borderRight: i === 4 ? '2px solid #64748B' : undefined, ...extra });
+    const hd = extra => th({ position: 'sticky', top: 0, zIndex: 4, ...extra });
+    const fh = (i, extra) => th({ position: 'sticky', top: 0, left: FL[i], zIndex: 6, minWidth: FW[i], width: FW[i], maxWidth: FW[i], boxSizing: 'border-box', borderRight: i === 4 ? '2px solid #64748B' : undefined, ...extra });
+    const pc = (x, den) => (den > 0 && x > 0 ? (x / den * 100).toFixed(1) + '%' : dash);
+    const TOT = '#E2E8F0', tb = { position: 'sticky', bottom: 0, zIndex: 3, fontWeight: 700, background: TOT };
+    const mon = MONTHS[mat.ym % 100 - 1];
+    matrixEl = ce('div', { style: { overflow: 'auto', maxHeight: 'calc(100vh - 190px)', borderRadius: 10, border: '1px solid #E2E8F0' } },
+      ce('table', { style: { borderCollapse: 'separate', borderSpacing: 0, width: '100%' } },
+        ce('thead', null, ce('tr', null,
+          ce('th', { style: fh(0, { textAlign: 'left' }) }, 'Lead day'), ce('th', { style: fh(1) }, 'Leads'), ce('th', { style: fh(2) }, 'Retailed'),
+          ce('th', { style: fh(3) }, 'Within month'), ce('th', { style: fh(4) }, '% within'),
+          ...(showDays ? Array.from({ length: mat.dim }, (_, c) => ce('th', { key: c, style: hd({ background: '#0F766E', minWidth: 34, padding: '7px 3px' }) }, String(c + 1))) : []),
+          ce('th', { style: hd({ background: '#0F766E' }) }, 'Later months'), ce('th', { style: hd({ background: '#0F766E' }) }, '% later'),
+          ce('th', { style: hd({ background: '#475569' }) }, 'No retail date'))),
+        ce('tbody', null,
+          ...showRows.map(({ r, d }) => { const w = r.ret - r.later - r.nod; return ce('tr', { key: d },
+            ce('td', { style: td(fz(0, '#F1F5F9', { textAlign: 'left', fontWeight: 700 })) }, d === 0 ? 'No day' : d + ' ' + mon),
+            ce('td', { style: td(fz(1, '#fff', { fontWeight: 700 })) }, r.L ? Nf(r.L) : dash), ce('td', { style: td(fz(2, '#fff', { fontWeight: 700 })) }, r.ret ? Nf(r.ret) : dash),
+            ce('td', { style: td(fz(3, '#fff', { fontWeight: 700 })) }, w ? Nf(w) : dash), ce('td', { style: td(fz(4, '#fff', { fontWeight: 700, color: '#B91C1C' })) }, pc(w, r.L)),
+            ...(showDays ? r.cells.map((v, c) => ce('td', { key: c, style: td({ ...cw, background: v ? heat(v) : (c + 1 === d ? '#CBD5E1' : undefined), color: v ? '#0f172a' : '#E2E8F0', fontWeight: c + 1 === d ? 700 : undefined }) }, v || '·')) : []),
+            ce('td', { style: td({ fontWeight: 700 }) }, r.later ? Nf(r.later) : dash), ce('td', { style: td({ fontWeight: 700, color: '#0F766E' }) }, pc(r.later, r.L)),
+            ce('td', { style: td({ color: '#64748B' }) }, r.nod || dash)); }),
+          (() => { const w = mat.tRet - mat.tLater - mat.tNod; return ce('tr', { key: 'tot' },
+            ce('td', { style: td(fz(0, TOT, { textAlign: 'left', fontWeight: 700, bottom: 0, zIndex: 5 })) }, '∑ Total'),
+            ce('td', { style: td(fz(1, TOT, { fontWeight: 700, bottom: 0, zIndex: 5 })) }, Nf(mat.tL)), ce('td', { style: td(fz(2, TOT, { fontWeight: 700, bottom: 0, zIndex: 5 })) }, Nf(mat.tRet)),
+            ce('td', { style: td(fz(3, TOT, { fontWeight: 700, bottom: 0, zIndex: 5 })) }, w ? Nf(w) : dash), ce('td', { style: td(fz(4, TOT, { fontWeight: 700, bottom: 0, zIndex: 5, color: '#B91C1C' })) }, pc(w, mat.tL)),
+            ...(showDays ? mat.colTot.map((v, c) => ce('td', { key: c, style: td({ ...cw, ...tb }) }, v || dash)) : []),
+            ce('td', { style: td(tb) }, mat.tLater ? Nf(mat.tLater) : dash), ce('td', { style: td({ ...tb, color: '#0F766E' }) }, pc(mat.tLater, mat.tL)),
+            ce('td', { style: td(tb) }, mat.tNod || dash)); })())));
+  }
+  const has = s => !!(s && s.size);
+  return ce('div', { className: 'fade-up' },
+    ce('div', { style: { padding: '7px 14px', background: '#FFF7ED', border: '1px solid #FDBA74', borderRadius: 8, fontSize: 12, color: '#7C2D12', marginBottom: 12 } },
+      'ⓘ  Lead-creation basis: every lead month is followed through the months it retailed in (no N+2 limit), whatever the On Create / On Update switch says.' + (has(filters.purMdls) ? ' Purch. Model: retails follow it, leads do not.' : '')),
+    ce('div', { className: 'card', style: { padding: '16px 18px', marginBottom: 14, borderTop: '3px solid #9A3412' } },
+      ce('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12, flexWrap: 'wrap' } },
+        ce('div', { className: 'section-title', style: { marginBottom: 0, flex: 1 } }, 'Lead to retail turnaround, by lead month'),
+        heroCanExport() && ce(ExportBtn, { onClick: exportData })),
+      ce('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 14 } },
+        kpi('Leads', Nf(summary.total.leads), '#003087'), kpi('Retailed', Nf(summary.total.ret), '#EA580C'), kpi('Conversion', summary.total.conv.toFixed(1) + '%', '#B45309'),
+        kpi('Median', ov ? dInt(ov.med) : dash), kpi('Average', ov ? dAvg(ov.avg) : dash), kpi('90th percentile', ov ? dInt(ov.p90) : dash), kpi('Within 7 days', ov ? ov.w7.toFixed(0) + '%' : dash, '#16a34a')),
+      summaryTable,
+      ce('div', { className: 'fs-10', style: { color: '#64748B', marginTop: 8 } },
+        'Retailed = leads of that month that have retailed so far (counted in their retail/booking month). Open = not retailed yet. Days use the lead creation date and the retail date; retails missing either are left out of the days columns only. Recent months look faster because leads that have not retailed yet are not counted.')),
+    ce('div', { className: 'card', style: { padding: '16px 18px', marginBottom: 14, borderTop: '3px solid #0F766E' } },
+      ce('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6, flexWrap: 'wrap' } },
+        ce('div', { className: 'section-title', style: { marginBottom: 0, flex: 1 } }, 'Day by day: lead day (rows) × retail day (columns)'),
+        mat && ce('button', { className: 'btn btn-secondary', style: { fontSize: 11 }, onClick: () => setShowDays(v => !v) }, (showDays ? '▾ Hide' : '▸ Show') + ' day columns (1–' + mat.dim + ')'),
+        ce('select', { value: sel, onChange: e => setSel(e.target.value), style: { fontSize: 12, padding: '4px 8px', borderRadius: 6, border: '1px solid #CBD5E1' } }, ...opts.map(m => ce('option', { key: m, value: m }, m)))),
+      ce('div', { className: 'fs-10', style: { color: '#64748B', marginBottom: 8 } },
+        'Each row is a lead-creation day, each column the calendar day of the retail. The grey cell marks the lead day itself (same-day retail). Later months and retails without a date are on the right.'),
+      matrixEl));
+});
+
+/* ── VAHAN GAP ──────────────────────────────────────────────────────── */
+// Data: ./data/hero_vahan.json, built by tools/make_hero_vahan.py from the BD Contribution pipeline
+// (Hero ICE registrations by RTO market + our city -> market mapping). Has its own State filter.
+let _heroVahanP = null;
+function loadHeroVahan() {
+  if (!_heroVahanP) _heroVahanP = fetch('./data/hero_vahan.json', { cache: 'no-store' })
+    .then(r => (r.ok ? r.json() : null)).catch(() => null)
+    .then(v => { if (!v) _heroVahanP = null; return v; });
+  return _heroVahanP;
+}
+function heroNormKey(s) { return String(s || '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ''); }
+const HeroVahanGapTab = React.memo(function HeroVahanGapTab({ rawJoined }) {
+  const [vh, setVh] = useState(undefined);
+  useEffect(() => { let live = true; loadHeroVahan().then(v => { if (live) setVh(v || null); }); return () => { live = false; }; }, []);
+  const [view, setView] = useState('state');
+  const [sel, setSel] = useState(null);
+  const [stF, setStF] = useState(new Set());
+  const [sort, setSort] = useState({ k: 'gapL', dir: -1 });
+  const nm = vh ? vh.months.length : 0;
+  const months = useMemo(() => (sel && sel.length ? sel : [...Array(nm).keys()].slice(-2)), [sel, nm]);
+
+  // Our side per Vahan market x month: leads by lead month (creation), retails by booking month (On Update basis).
+  // A partly covered last month only counts our leads / retails up to the Vahan cut-off date.
+  const ours = useMemo(() => {
+    if (!vh) return null;
+    const mIdx = {}; vh.months.forEach((m, j) => { mIdx[MONTHS[+m.slice(5, 7) - 1] + "'" + m.slice(0, 4)] = j; });
+    const cut = +vh.through.replace(/-/g, ''), cutYm = Math.floor(cut / 100);
+    const rest = {}; vh.mk.forEach(([s, m], i) => { if (m === 'Rest of ' + s) rest[heroNormKey(s)] = i; });
+    const nMk = vh.mk.length;
+    const L = Array.from({ length: nm }, () => new Float64Array(nMk + 1)), R = Array.from({ length: nm }, () => new Float64Array(nMk + 1));
+    const mkOf = r => { const s = heroNormKey(r.state), k = vh.map[s + '|' + heroNormKey(r.city)]; if (k != null) return k; const rs = rest[heroNormKey(vh.st[s] || '')]; return rs != null ? rs : nMk; };
+    let unmapped = 0;
+    for (const r of (rawJoined || [])) {
+      const jl = mIdx[r.lead_month];
+      let mk = -1;
+      if (jl != null) {
+        const lk = heroDayKey(r.leadDate);
+        if (!(Math.floor(lk / 100) === cutYm && lk > cut) && !(heroYm(r.lead_month) > cutYm)) { mk = mkOf(r); L[jl][mk] += 1; if (mk === nMk) unmapped++; }
+      }
+      if (!isRetailedLead(r, 'update')) continue;
+      const jr = mIdx[r.booking_month]; if (jr == null) continue;
+      const rk = heroDayKey(r.retailDate);
+      if (Math.floor(rk / 100) === cutYm && rk > cut) continue;
+      if (mk < 0) mk = mkOf(r);
+      R[jr][mk] += (r.retailCount || 1);
+    }
+    return { L, R, unmapped };
+  }, [vh, rawJoined, nm]);
+
+  const calc = useMemo(() => {
+    if (!vh || !ours) return null;
+    const nMk = vh.mk.length, V = Array.from({ length: nm }, () => new Float64Array(nMk));
+    for (const [k, j, ice] of vh.v) V[j][k] += ice;
+    const sumM = (A, k) => months.reduce((s, j) => s + A[j][k], 0);
+    const mkV = [], mkL = [], mkR = [];
+    for (let k = 0; k < nMk; k++) { mkV.push(sumM(V, k)); mkL.push(sumM(ours.L, k)); mkR.push(sumM(ours.R, k)); }
+    const TV = mkV.reduce((s, x) => s + x, 0), TL = mkL.reduce((s, x) => s + x, 0) + months.reduce((s, j) => s + ours.L[j][nMk], 0),
+          TR = mkR.reduce((s, x) => s + x, 0) + months.reduce((s, j) => s + ours.R[j][nMk], 0);
+    const mk = (name, state, Vv, Lv, Rv) => {
+      const vs = TV > 0 ? Vv / TV * 100 : 0, ls = TL > 0 ? Lv / TL * 100 : 0, rs = TR > 0 ? Rv / TR * 100 : 0;
+      const iL = vs > 0 ? ls / vs * 100 : null, iR = vs > 0 ? rs / vs * 100 : null;
+      return { name, state, V: Vv, L: Lv, R: Rv, vs, ls, rs, iL, iR, gapL: TV > 0 ? Vv / TV * TL - Lv : 0, gapR: TV > 0 ? Vv / TV * TR - Rv : 0,
+        l2r: Lv > 0 ? Rv / Lv * 100 : null, focus: iL == null ? '—' : iL < 90 ? 'Leads' : (iR != null && iR < 90) ? 'Conversion' : 'On par' };
+    };
+    const st = new Map();
+    vh.mk.forEach(([s], k) => { const e = st.get(s) || [0, 0, 0]; e[0] += mkV[k]; e[1] += mkL[k]; e[2] += mkR[k]; st.set(s, e); });
+    const stAll = [...st].map(([s, e]) => mk(s, s, e[0], e[1], e[2]));
+    const ctAll = [], restV = vh.mk.reduce((s, [st0, m], k) => s + (m.startsWith('Rest of ') ? mkV[k] : 0), 0);
+    vh.mk.forEach(([s, m], k) => { if (!m.startsWith('Rest of ')) ctAll.push(mk(m, s, mkV[k], mkL[k], mkR[k])); });
+    return { TV, TL, TR, stAll, ctAll, restV };
+  }, [vh, ours, months, nm]);
+
+  if (vh === undefined) return ce('div', { className: 'fs-13', style: { padding: 40, textAlign: 'center', color: '#94A3B8' } }, 'Loading Vahan data…');
+  if (!vh || !calc) return heroEmpty('', 'Vahan data is not in the dashboard yet', 'It is added with tools/make_hero_vahan.py after each Vahan month update.');
+
+  const dateTxt = s => { const d = new Date(s + 'T00:00:00'); return d.getDate() + ' ' + MONTHS[d.getMonth()] + ' ' + d.getFullYear(); };
+  const mLabel = j => { const m = vh.months[j]; const lbl = MONTHS[+m.slice(5, 7) - 1] + "'" + m.slice(2, 4); return vh.through.slice(0, 7) === m && +vh.through.slice(8) < new Date(+m.slice(0, 4), +m.slice(5, 7), 0).getDate() ? lbl + '*' : lbl; };
+  const partial = months.some(j => mLabel(j).endsWith('*'));
+  const states = calc.stAll.map(r => r.name).sort();
+  const stOn = stF && stF !== FILTER_CLEARED && stF.size > 0, stNone = stF === FILTER_CLEARED;
+  const inSt = r => (stNone ? false : (!stOn || stF.has(r.state)));
+  let rows = (view === 'state' ? calc.stAll : calc.ctAll).filter(inSt), note = '';
+  if (view === 'city') { const under = rows.filter(r => r.gapL > 0).sort((a, b) => b.gapL - a.gapL); note = under.length + ' under-indexed cities' + (under.length > 50 ? ' — showing the 50 with the largest lead gap' : ''); rows = under.slice(0, 50); }
+  const sk = sort.k, val = (r, k) => (k === 'name' || k === 'state' || k === 'focus' ? r[k] : (r[k] == null ? -Infinity : r[k]));
+  rows = [...rows].sort((a, b) => { const x = val(a, sk), y = val(b, sk); const c = typeof x === 'string' ? x.localeCompare(y) : x - y; return c * sort.dir || b.gapL - a.gapL; });
+  const tot = rows.reduce((t, r) => ({ V: t.V + r.V, L: t.L + r.L, R: t.R + r.R, gL: t.gL + r.gapL, gR: t.gR + r.gapR }), { V: 0, L: 0, R: 0, gL: 0, gR: 0 });
+  const underStates = calc.stAll.filter(r => r.gapL > 0), gapSum = underStates.reduce((s, r) => s + r.gapL, 0);
+  const fmt0 = n => Nf(Math.round(n)), pc = n => (n == null ? '—' : n.toFixed(1) + '%'), pc2 = n => (n == null ? '—' : n.toFixed(2) + '%');
+  const idxCol = n => (n == null ? '#94A3B8' : n < 80 ? '#B91C1C' : n < 100 ? '#D97706' : '#15803D');
+  const gapTxt = n => (n > 0 ? '+' : n < 0 ? '−' : '') + fmt0(Math.abs(n));
+  const focusCol = { Leads: '#B91C1C', Conversion: '#7C3AED', 'On par': '#15803D' };
+  const periodTxt = months.map(mLabel).join(' + ');
+  const toggleMonth = j => { const cur = new Set(months); if (cur.has(j)) { if (cur.size > 1) cur.delete(j); } else cur.add(j); setSel([...cur].sort((a, b) => a - b)); };
+  const pill = (on, onClick, label, key) => ce('button', { key, onClick, style: { padding: '4px 12px', borderRadius: 20, fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit',
+    border: '1.5px solid ' + (on ? '#9A3412' : '#CBD5E1'), background: on ? '#9A3412' : '#fff', color: on ? '#fff' : '#475569' } }, label);
+  const head = (k, label, left, title) => ce('th', { key: k, className: left ? 'left' : undefined, title,
+    onClick: () => setSort(s => (s.k === k ? { k, dir: -s.dir } : { k, dir: (k === 'name' || k === 'state' || k === 'focus') ? 1 : -1 })),
+    style: { cursor: 'pointer', whiteSpace: 'nowrap', userSelect: 'none' } }, label, ce('span', { style: { opacity: sk === k ? 1 : 0.3, marginLeft: 3, fontSize: 9 } }, sk === k ? (sort.dir > 0 ? '▲' : '▼') : '⇅'));
+  const lbl = t => ce('div', { className: 'fs-9', style: { color: '#64748B', fontWeight: 700, letterSpacing: '.06em', marginBottom: 6 } }, t);
+  const kpi = (label, value, subTxt, color) => ce('div', { style: { minWidth: 150 } }, lbl(label.toUpperCase()),
+    ce('div', { className: 'fs-18', style: { fontWeight: 800, fontFamily: 'DM Mono,monospace', color: color || '#0f172a' } }, value),
+    subTxt && ce('div', { className: 'fs-10', style: { color: '#64748B' } }, subTxt));
+  const exportData = () => {
+    const h = [view === 'state' ? 'State' : 'City'].concat(view === 'city' ? ['State'] : []).concat(['Vahan regs', 'Vahan share %', 'Our leads', 'Lead share %', 'Lead index', 'Lead gap', 'Our retails', 'Retail share %', 'Retail index', 'Retail gap', 'L2R %', 'Focus']);
+    const r2 = n => (n == null ? '' : +n.toFixed(2));
+    exportXlsx({ ['Vahan gap ' + view]: [['Period', periodTxt]].concat([h], rows.map(r => [r.name].concat(view === 'city' ? [r.state] : []).concat([Math.round(r.V), r2(r.vs), Math.round(r.L), r2(r.ls), r.iL == null ? '' : Math.round(r.iL), Math.round(r.gapL), Math.round(r.R), r2(r.rs), r.iR == null ? '' : Math.round(r.iR), Math.round(r.gapR), r2(r.l2r), r.focus]))) }, 'Hero_Vahan_Gap_' + view);
+  };
+  return ce('div', { className: 'fade-up' },
+    ce('div', { className: 'card', style: { padding: '14px 18px', marginBottom: 14 } },
+      ce('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 18, alignItems: 'flex-end' } },
+        ce('div', null, lbl('VIEW'), ce('div', { style: { display: 'flex', gap: 6 } },
+          pill(view === 'state', () => setView('state'), 'State view', 's'), pill(view === 'city', () => setView('city'), 'City view (top 50)', 'c'))),
+        ce('div', null, lbl('MONTHS (VAHAN DATA ' + dateTxt(vh.from).toUpperCase() + ' – ' + dateTxt(vh.through).toUpperCase() + ')'),
+          ce('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, vh.months.map((_, j) => pill(months.includes(j), () => toggleMonth(j), mLabel(j), j)))),
+        ce('div', null, lbl('STATE'), ce(MultiSelect, { label: 'State', options: states, selected: stF, onChange: setStF })),
+        ce('div', { style: { marginLeft: 'auto', textAlign: 'right' } },
+          ce('div', { className: 'fs-10', style: { color: '#64748B' } }, 'Vahan last updated'),
+          ce('div', { className: 'fs-13', style: { fontWeight: 700, color: '#334155' } }, vh.updated),
+          heroCanExport() && ce('div', { style: { marginTop: 6 } }, ce(ExportBtn, { onClick: exportData }))))),
+    ce('div', { className: 'card', style: { padding: '14px 18px', marginBottom: 14, display: 'flex', flexWrap: 'wrap', gap: 28 } },
+      kpi('Hero registrations (Vahan, ICE)', fmt0(calc.TV), periodTxt + ' · all India'),
+      kpi('Our leads', fmt0(calc.TL), calc.TV > 0 ? (calc.TL / calc.TV).toFixed(2) + ' leads per Vahan registration' : ''),
+      kpi('Our retails', fmt0(calc.TR), calc.TV > 0 ? pc2(calc.TR / calc.TV * 100) + ' of Vahan registrations' : ''),
+      kpi('Leads short of par', fmt0(gapSum), underStates.length + ' states under-indexed', '#B91C1C'),
+      partial && kpi('Cut-off', dateTxt(vh.through), '* our leads / retails counted to this date', '#92400E')),
+    ce('div', { className: 'card', style: { padding: '14px 18px' } },
+      ce('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 8, marginBottom: 8 } },
+        ce('div', { className: 'section-title', style: { marginBottom: 0 } }, (view === 'state' ? 'States' : 'Cities') + ' — where our share is below Hero’s share of Vahan registrations'),
+        ce('div', { className: 'fs-11', style: { color: '#64748B' } }, view === 'city' ? note : rows.length + ' states, largest lead gap first')),
+      rows.length === 0 && ce('div', { className: 'fs-12', style: { padding: 20, textAlign: 'center', color: '#94A3B8' } }, view === 'city' ? 'No under-indexed cities for this selection.' : 'No states selected.'),
+      rows.length > 0 && ce('div', { className: 'scroll-x' },
+        ce('table', null,
+          ce('thead', null, ce('tr', null, ce('th', { className: 'left' }, '#'),
+            head('name', view === 'state' ? 'State' : 'City', true), view === 'city' && head('state', 'State', true),
+            head('V', 'Vahan regs', false, 'Hero ICE registrations in Vahan'), head('vs', 'Vahan share', false, 'Share of all-India Hero registrations'),
+            head('L', 'Our leads'), head('ls', 'Lead share'), head('iL', 'Lead index', false, 'Lead share ÷ Vahan share × 100. Below 100 = under-indexed'),
+            head('gapL', 'Lead gap', false, 'Leads at par with Vahan share, minus actual leads'),
+            head('R', 'Our retails'), head('rs', 'Retail share'), head('iR', 'Retail index', false, 'Retail share ÷ Vahan share × 100'),
+            head('gapR', 'Retail gap', false, 'Retails at par with Vahan share, minus actual retails'),
+            head('l2r', 'L2R %'), head('focus', 'Focus', false, 'Leads: lead index below 90. Conversion: leads fine but retail index below 90. On par: both 90 or more'))),
+          ce('tbody', null, rows.map((r, i) => ce('tr', { key: r.state + '|' + r.name },
+            ce('td', { style: { color: '#94A3B8' } }, i + 1), ce('td', { className: 'label', style: { whiteSpace: 'nowrap' } }, r.name),
+            view === 'city' && ce('td', { className: 'label', style: { color: '#64748B', whiteSpace: 'nowrap' } }, r.state),
+            ce('td', null, fmt0(r.V)), ce('td', null, pc2(r.vs)), ce('td', null, fmt0(r.L)), ce('td', null, pc2(r.ls)),
+            ce('td', { style: { color: idxCol(r.iL), fontWeight: 700 } }, r.iL == null ? '—' : Math.round(r.iL)),
+            ce('td', { style: { color: r.gapL > 0 ? '#B91C1C' : '#15803D', fontWeight: 700 } }, gapTxt(r.gapL)),
+            ce('td', { style: { color: '#EA580C', fontWeight: 700 } }, fmt0(r.R)), ce('td', null, pc2(r.rs)),
+            ce('td', { style: { color: idxCol(r.iR), fontWeight: 700 } }, r.iR == null ? '—' : Math.round(r.iR)),
+            ce('td', { style: { color: r.gapR > 0 ? '#B91C1C' : '#15803D', fontWeight: 700 } }, gapTxt(r.gapR)),
+            ce('td', { style: { color: '#D97706' } }, pc(r.l2r)), ce('td', { style: { color: focusCol[r.focus] || '#64748B', fontWeight: 700 } }, r.focus)))),
+          ce('tfoot', null, ce('tr', { style: { fontWeight: 800, background: '#F1F5F9' } },
+            ce('td', null, ''), ce('td', { className: 'label' }, 'Total shown'), view === 'city' && ce('td', null, ''),
+            ce('td', null, fmt0(tot.V)), ce('td', null, pc2(calc.TV > 0 ? tot.V / calc.TV * 100 : 0)),
+            ce('td', null, fmt0(tot.L)), ce('td', null, pc2(calc.TL > 0 ? tot.L / calc.TL * 100 : 0)),
+            ce('td', null, tot.V > 0 && calc.TV > 0 && calc.TL > 0 ? Math.round((tot.L / calc.TL) / (tot.V / calc.TV) * 100) : '—'), ce('td', null, gapTxt(tot.gL)),
+            ce('td', null, fmt0(tot.R)), ce('td', null, pc2(calc.TR > 0 ? tot.R / calc.TR * 100 : 0)),
+            ce('td', null, tot.V > 0 && calc.TV > 0 && calc.TR > 0 ? Math.round((tot.R / calc.TR) / (tot.V / calc.TV) * 100) : '—'), ce('td', null, gapTxt(tot.gR)),
+            ce('td', null, pc(tot.L > 0 ? tot.R / tot.L * 100 : null)), ce('td', null, ''))))),
+      ce('div', { className: 'fs-10', style: { color: '#64748B', marginTop: 10, lineHeight: 1.6 } },
+        ce('div', null, 'Like for like: Vahan covers ' + dateTxt(vh.from) + ' – ' + dateTxt(vh.through) + ', so only those months are offered and our leads and retails are taken for the same months.' + (partial ? ' * The last month is only partly covered, so our leads and retails for it are counted up to the same cut-off date.' : '')),
+        ce('div', null, 'Share = the row’s part of the all-India total for the selected months (the State filter only picks rows; shares stay all-India). Index = our share ÷ Vahan share × 100. Gap = what we would have at par with the Vahan share, minus what we have.'),
+        ce('div', null, 'Vahan = Hero MotoCorp petrol (ICE) registrations; Vida EV is left out because these leads are ICE models. Leads by creation month; retails by retail month (On Update basis, like Vahan) whatever the toggle says. The global filter bar does not apply here (Vahan has no model or source split).'),
+        view === 'city' && ce('div', null, 'Cities are matched to Vahan RTO markets the same way as the BD Contribution site. Cities without a match sit under “Rest of <state>” and appear in the State view only (' + fmt0(calc.restV) + ' Vahan registrations, ' + (calc.TV > 0 ? (calc.restV / calc.TV * 100).toFixed(1) : '0') + '% of all-India).'),
+        ours.unmapped > 0 && ce('div', null, Nf(ours.unmapped) + ' leads in these months have a state that is not on Vahan; they count in the all-India total only.'))));
+});
+
 const TABS = [
   { id:'overview',        label:'Overview' },
+  { id:'daily',           label:'Day on Day' },
   { id:'source',          label:'Source Analysis' },
   { id:'webid',           label:'Lead Categorisation' },
   { id:'ltxsrc',          label:'LT \u00d7 Source' },
   { id:'modelxsrc',       label:'Model Performance' },
+  { id:'modelperf',       label:'Model MoM' },
   { id:'statexsrc',       label:'State Performance' },
   { id:'geodealer',       label:'Geo & Dealer' },
+  { id:'vahan',           label:'Vahan Gap' },
   { id:'targetdelivery',  label:'Target vs Delivery' },
+  { id:'statusfunnel',    label:'Status Funnel' },
   { id:'dispersion',      label:'Retail Dispersion' },
   { id:'pivot',           label:'Pivot Table' },
+  { id:'ageing',          label:'Retail Ageing' },
+  { id:'tat',             label:'Lead → Retail TAT' },
 ];
 
 function App({fbUser,role,presence,onSignOut,onAdminOpen,upgradeRequested,onRequestUpgrade}){
@@ -6708,9 +7567,9 @@ function App({fbUser,role,presence,onSignOut,onAdminOpen,upgradeRequested,onRequ
       ?TABS.filter(t=>['overview','modelxsrc','geodealer','targetdelivery'].includes(t.id))
            .map(t=>t.id==='targetdelivery'?{...t,label:'Planned vs Delivery'}:t)
       :viewerMode
-      ?TABS.filter(t=>['modelxsrc','statexsrc','webid','geodealer','targetdelivery'].includes(t.id))
-      :TABS
-  ,[clientMode,viewerMode]);
+      ?TABS.filter(t=>['modelxsrc','modelperf','statexsrc','webid','geodealer','targetdelivery'].includes(t.id))
+      :TABS.filter(t=>(t.id!=='tat'||role==='admin')&&(t.id!=='daily'||role==='admin'||role==='full'))
+  ,[clientMode,viewerMode,role]);
 
   // Auto-navigate to first visible tab when role changes visible set
   useEffect(()=>{
@@ -6799,9 +7658,15 @@ function App({fbUser,role,presence,onSignOut,onAdminOpen,upgradeRequested,onRequ
       case 'targetdelivery':  return ce(TargetDeliveryTab,   {data:wIdFilteredData,filters,RT,rawJoined:wIdFilteredRawJoined,leadsMode,viewerMode:noSource,clientMode});
       case 'dispersion':      return ce(DispersionTab,       {...props,nsRetailRows:nsRetailRowsF});
       case 'pivot':       return ce(PivotTab,         {...props,rawJoined:wIdFilteredRawJoined,leadsMode});
+      case 'daily':        return (role==='admin'||role==='full')?ce(HeroDailyTab,{rawJoined:wIdFilteredRawJoined,filters,months,RT,leadsMode}):null;
+      case 'modelperf':    return ce(HeroModelMoMTab,     {rawJoined:wIdFilteredRawJoined,filters,months,RT,leadsMode});
+      case 'statusfunnel': return ce(HeroStatusFunnelTab, {rawJoined:wIdFilteredRawJoined,filters,months});
+      case 'ageing':       return ce(HeroRetailAgeingTab, {rawJoined:wIdFilteredRawJoined,filters,months,RT,leadsMode});
+      case 'tat':          return role==='admin'?ce(HeroTatTab,{rawJoined:wIdFilteredRawJoined,filters,months,RT}):null;
+      case 'vahan':        return ce(HeroVahanGapTab,     {rawJoined:effectiveRawJoined});
       default: return null;
     }
-  },[tab,data,dataL1V,effectiveData,wIdFilteredData,effectiveRawData,effectiveRawJoined,wIdFilteredRawJoined,filters,months,RT,viewerMode,clientMode,onDetailedCsv,leadsMode,l1vMode,nsRetailRowsF,filteredRawPayload]);
+  },[tab,role,data,dataL1V,effectiveData,wIdFilteredData,effectiveRawData,effectiveRawJoined,wIdFilteredRawJoined,filters,months,RT,viewerMode,clientMode,onDetailedCsv,leadsMode,l1vMode,nsRetailRowsF,filteredRawPayload]);
 
   if(!effectiveData)return ce(HeroSyncScreen,{onSync:handleSync,syncing,syncErr});
 
@@ -6890,14 +7755,14 @@ function App({fbUser,role,presence,onSignOut,onAdminOpen,upgradeRequested,onRequ
     ),
     /* Tab nav */
     ce('div',{style:{background:'#fff',borderBottom:'2px solid #FED7AA',position:'sticky',top:54,zIndex:99,boxShadow:'0 2px 8px rgba(124,45,18,.08)'}},
-      ce('div',{style:{maxWidth:1700,margin:'0 auto',display:'flex',alignItems:'center',gap:0,padding:'0 16px',opacity:isPending?0.6:1,transition:'opacity .15s'}},
+      ce('div',{style:{maxWidth:1700,margin:'0 auto',display:'flex',alignItems:'center',gap:0,padding:'0 16px',overflowX:'auto',opacity:isPending?0.6:1,transition:'opacity .15s'}},
         visibleTabs.map(t=>ce('button',{key:t.id,className:'tab-pill'+(tab===t.id?' active':''),onClick:()=>startT(()=>setTab(t.id))},t.label)),
         isPending&&ce('span',{style:{marginLeft:12,fontSize:12,color:'#6B7280'}},'Loading\u2026')
       )
     ),
     /* Filter bar */
     ce('div',{style:{maxWidth:1700,margin:'0 auto',padding:'14px 16px 0',opacity:isPending?0.6:1,transition:'opacity .15s'}},
-      ce(FilterBar,{data:effectiveData,filters,onFiltersChange:f=>startT(()=>setFilters(f)),RT,setRT,viewerMode:viewerMode||clientMode,clientMode,zoneAoOptions})
+      tab!=='vahan'&&ce(FilterBar,{data:effectiveData,filters,onFiltersChange:f=>startT(()=>setFilters(f)),RT,setRT,viewerMode:viewerMode||clientMode,clientMode,zoneAoOptions})
     ),
     /* Tab content */
     ce('div',{style:{maxWidth:1700,margin:'0 auto',padding:'14px 16px 32px'}},
