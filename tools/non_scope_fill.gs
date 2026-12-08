@@ -40,6 +40,7 @@ var FIELDS = [
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('BikeDekho')
+    .addItem('Upload client file (Hero Non-CPS)…', 'showClientUpload')
     .addItem('Fill Non-CPS Zone/AO/Source', 'fillNonScopeManual')
     .addToUi();
 }

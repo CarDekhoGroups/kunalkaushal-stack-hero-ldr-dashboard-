@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html>
+<head>
+<base target="_top">
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+<style>
+  body { font: 13px/1.45 Arial, sans-serif; color: #202124; margin: 4px 6px; }
+  h3 { margin: 6px 0 8px; font-size: 14px; }
+  .muted { color: #5f6368; }
+  table { border-collapse: collapse; margin: 8px 0; }
+  td, th { border: 1px solid #dadce0; padding: 3px 10px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  .warn { background: #fce8e6; color: #a50e0e; padding: 6px 8px; border-radius: 4px; margin: 6px 0; }
+  .ok { background: #e6f4ea; color: #137333; padding: 6px 8px; border-radius: 4px; margin: 6px 0; }
+  button { margin-top: 10px; padding: 6px 14px; font-size: 13px; cursor: pointer; }
+  button.primary { background: #1a73e8; color: #fff; border: 0; border-radius: 4px; }
+  button:disabled { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+<h3>1. Choose the client's file</h3>
+<input type="file" id="file" accept=".xlsx,.xls,.csv">
+<div class="muted">The full export of Hero invoices (e.g. "Records Present 20373.xlsx"). Only the 10 Non-CPS models are kept.</div>
+<div id="status"></div>
+<div id="preview"></div>
+<div id="actions" style="display:none">
+  <button class="primary" id="apply">Apply — replace the tab</button>
+  <button onclick="google.script.host.close()">Cancel</button>
+</div>
+
+<script>
+var MODELS = <?!= models ?>;
+var payload = null;
+var $ = function (id) { return document.getElementById(id); };
+var MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+var DATE_COLS = ['lead date time', 'created date time', 'close date', 'invoice date'];
+
+function norm(s) { return String(s == null ? '' : s).toLowerCase().replace(/\s+/g, ' ').trim(); }
+function pad(n) { return (n < 10 ? '0' : '') + n; }
+function status(html, cls) { $('status').innerHTML = '<div class="' + (cls || 'muted') + '">' + html + '</div>'; }
+
+// -> {y,m,d,H,M,S} or null. Numbers are Excel serials; DD-MM-YYYY treats the first number as the day.
+function parseDate(v) {
+  if (v === '' || v == null) return null;
+  if (typeof v === 'number') {
+    var p = XLSX.SSF.parse_date_code(v);
+    return p ? { y: p.y, m: p.m, d: p.d, H: p.H, M: p.M, S: Math.floor(p.S) } : null;
+  }
+  var s = String(v).trim(), a;
+  if ((a = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/)))
+    return { y: +a[1], m: +a[2], d: +a[3], H: +(a[4] || 0), M: +(a[5] || 0), S: +(a[6] || 0) };
+  if ((a = s.match(/^(\d{1,2})-(\d{1,2})-(\d{4})(?: (\d{1,2}):(\d{2})(?::(\d{2}))?)?/)))
+    return { y: +a[3], m: +a[2], d: +a[1], H: +(a[4] || 0), M: +(a[5] || 0), S: +(a[6] || 0) };
+  if ((a = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?: (\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?/i))) {
+    var H = +(a[4] || 0); if (a[7]) { H = H % 12; if (/pm/i.test(a[7])) H += 12; }
+    return { y: +a[3], m: +a[1], d: +a[2], H: H, M: +(a[5] || 0), S: +(a[6] || 0) };
+  }
+  return null;
+}
+function fmtDateTime(p) { // 8/3/2026 5:25:19 PM (what the tab shows)
+  var h = p.H % 12 || 12;
+  return p.m + '/' + p.d + '/' + p.y + ' ' + h + ':' + pad(p.M) + ':' + pad(p.S) + ' ' + (p.H < 12 ? 'AM' : 'PM');
+}
+function fmtInvoiceDate(p) { return pad(p.d) + '-' + pad(p.m) + '-' + p.y; } // 08-08-2026
+function fmtMonth(p) { return p ? MON[p.m - 1] + ' ' + p.y : ''; }
+function str(v) { return v == null ? '' : String(v).replace(/[\t\r\n]/g, ' ').trim(); }
+
+$('file').addEventListener('change', function (e) {
+  var f = e.target.files[0]; if (!f) return;
+  $('preview').innerHTML = ''; $('actions').style.display = 'none';
+  status('Reading ' + f.name + '…');
+  var rd = new FileReader();
+  rd.onload = function () {
+    try { payload = build(new Uint8Array(rd.result), f.name); }
+    catch (err) { status('Could not read the file: ' + err.message, 'warn'); return; }
+    status('Read ' + payload.fileRows + ' rows; ' + payload.rows.length + ' are Non-CPS. Comparing with the tab…');
+    google.script.run.withSuccessHandler(showPreview).withFailureHandler(fail).previewClientUpload(payload);
+  };
+  rd.readAsArrayBuffer(f);
+});
+
+function build(bytes, name) {
+  var wb = XLSX.read(bytes, { type: 'array' });
+  var ws = wb.Sheets[wb.SheetNames[0]];
+  var aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: '' });
+  var hr = -1;
+  for (var i = 0; i < Math.min(10, aoa.length); i++) {
+    var n = aoa[i].map(norm);
+    if (n.indexOf('lead id') >= 0 && n.indexOf('invoiced model') >= 0) { hr = i; break; }
+  }
+  if (hr < 0) throw new Error('No header row with "Lead ID" and "Invoiced Model" in the first 10 rows.');
+  var header = aoa[hr].map(str), nh = header.map(norm);
+  var iId = nh.indexOf('lead id'), iModel = nh.indexOf('invoiced model');
+  var iInv = nh.indexOf('invoice date'), iLead = nh.indexOf('lead date time');
+  if (iInv < 0 || iLead < 0) throw new Error('"Invoice Date" or "Lead Date Time" column missing.');
+  var models = {}; MODELS.forEach(function (m) { models[norm(m)] = 1; });
+  var rows = [], fileRows = 0, badDates = 0;
+  for (var r = hr + 1; r < aoa.length; r++) {
+    var row = aoa[r];
+    if (!str(row[iId])) continue; // blank lines and the "Applied filters" footer
+    fileRows++;
+    if (!models[norm(row[iModel])]) continue;
+    var invP = parseDate(row[iInv]), leadP = parseDate(row[iLead]);
+    if (!invP) badDates++;
+    var out = header.map(function (h, c) {
+      var v = row[c];
+      if (DATE_COLS.indexOf(nh[c]) >= 0) {
+        var p = parseDate(v);
+        if (!p) return str(v);
+        return nh[c] === 'invoice date' ? fmtInvoiceDate(p) : fmtDateTime(p);
+      }
+      return str(v);
+    });
+    out.push(fmtMonth(invP), fmtMonth(leadP));
+    rows.push(out);
+  }
+  if (badDates) throw new Error(badDates + ' Non-CPS rows have an unreadable Invoice Date.');
+  return { fileName: name, fileRows: fileRows, header: header.concat(['__invMonth', '__leadMonth']), rows: rows };
+}
+
+function showPreview(p) {
+  status('');
+  var html = '<h3>2. Check the preview</h3>' +
+    '<div>' + p.fileName + ': ' + p.fileRows + ' invoices, <b>' + p.kept + '</b> Non-CPS.</div>' +
+    '<div>Tab today: ' + p.current + ' rows → after: <b>' + p.kept + '</b> rows ' +
+    '(<b>' + p.added + '</b> new, <b>' + p.removed + '</b> no longer in the client file).</div>' +
+    '<table><tr><th>Invoice month</th><th>Today</th><th>After</th></tr>' +
+    p.months.map(function (m) { return '<tr><td>' + m[0] + '</td><td>' + m[1] + '</td><td>' + m[2] + '</td></tr>'; }).join('') +
+    '</table>';
+  p.warnings.forEach(function (w) { html += '<div class="warn">⚠ ' + w + '</div>'; });
+  html += '<div class="muted">Apply makes a backup copy of the tab, then rewrites it and fills Zone / AO / ' +
+    'Lead Categorisation / Source from the lead masters (takes about a minute).</div>';
+  $('preview').innerHTML = html;
+  $('actions').style.display = 'block';
+}
+
+$('apply').addEventListener('click', function () {
+  $('apply').disabled = true;
+  status('Writing… this takes about a minute. Keep this window open.');
+  google.script.run.withSuccessHandler(function (r) {
+    $('actions').style.display = 'none';
+    status('Done: wrote <b>' + r.written + '</b> rows. Backup tab: "' + r.backup + '".' +
+      (r.notFound ? '<br>' + r.notFound + ' rows highlighted red — Lead ID not in any lead master (the dashboard cannot count them).' : '') +
+      '<br>Reload the Hero dashboard to see the new numbers.', 'ok');
+  }).withFailureHandler(fail).applyClientUpload(payload);
+});
+
+function fail(err) { $('apply').disabled = false; status('Error: ' + (err && err.message || err), 'warn'); }
+</script>
+</body>
+</html>
