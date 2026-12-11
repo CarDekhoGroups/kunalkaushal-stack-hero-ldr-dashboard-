@@ -415,6 +415,101 @@ async function fetchSheetCsvRaw(url,useExport){
   return text;
 }
 
+/* ── Prepared data (fast load) ───────────────────────────────────────────────────────────────────────
+   Reading the sheets live means ~250 MB of CSV and a minute of parsing in every browser. The bd-dashboard-data
+   project (Vercel) runs THIS page's own parse code on the same sheets every hour, and within ~15 min of this page
+   changing, and publishes the parsed rows as small files. The page uses them when they are fresh and were built from
+   exactly this version of the page (hash of this script); otherwise - and with ?live=1 - it reads the sheets live as
+   before. Export-only fields (encrypted mobile, id_verified_lead, enquiryId) come in a second file, loaded in the
+   background and awaited by the Detailed CSV exports. */
+const PREBUILT_BASE='https://bd-dashboard-data.vercel.app/';
+const PREBUILT_KEY='hero';
+const PREBUILT_MAX_AGE_H=6;   // older than this -> read the sheets live
+const PREBUILT_WARN_AGE_H=2;  // older than this -> corner warning (the hourly refresh is behind)
+async function heroPageHash(){
+  const s=[...document.scripts].filter(x=>!x.src).map(x=>x.textContent).sort((a,b)=>b.length-a.length)[0]||'';
+  const buf=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s.replace(/\r\n?/g,'\n')));
+  return [...new Uint8Array(buf)].map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+async function fetchGzJson(url){
+  const res=await fetch(url);
+  if(!res.ok) throw new Error('HTTP '+res.status+' for '+url);
+  const buf=new Uint8Array(await res.arrayBuffer());
+  const body=(buf[0]===0x1f&&buf[1]===0x8b)?new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip')):new Blob([buf]).stream();
+  return JSON.parse(await new Response(body).text());
+}
+function heroLocalDate(v){
+  if(v===null||v===undefined) return null;
+  if(v==='x') return new Date(NaN);
+  const d=new Date(v);
+  return new Date(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate(),d.getUTCHours(),d.getUTCMinutes(),d.getUTCSeconds(),d.getUTCMilliseconds());
+}
+function heroRevive(x){
+  if(Array.isArray(x)) return x.map(heroRevive);
+  if(x&&typeof x==='object'){
+    if('$D' in x) return heroLocalDate(x.$D);
+    if('$M' in x) return new Map(x.$M.map(heroRevive));
+    if('$S' in x) return new Set(x.$S.map(heroRevive));
+    const o={}; for(const k of Object.keys(x)) o[k]=heroRevive(x[k]); return o;
+  }
+  return x;
+}
+function heroDecodeTable(t){
+  // one object literal per row (a generated constructor): every row gets the same shape at once - ~7x faster than
+  // adding the fields one by one on 400k rows
+  const g=t.c.map(c=>{
+    if(c.t==='k'){ const d=c.d,i=c.i; return r=>d[i[r]]; }
+    if(c.t==='b'){ const v=c.v; return r=>v[r]===1; }
+    if(c.t==='D'){ const v=c.v; return r=>heroLocalDate(v[r]); }
+    if(c.t==='j'){ const v=c.v; return r=>heroRevive(v[r]); }
+    const v=c.v; return r=>v[r];
+  });
+  const mk=new Function('g','return function(r){return{'+t.f.map((f,i)=>JSON.stringify(f)+':g['+i+'](r)').join(',')+'};};')(g);
+  const rows=new Array(t.n);
+  for(let r=0;r<t.n;r++) rows[r]=mk(r);
+  return rows;
+}
+// meta + main file -> the same objects handleSync gets from the live sheets
+function heroPrebuiltFromData(meta,d){
+  const leadResult={rows:heroDecodeTable(d.lead.rows),...heroRevive(d.lead.rest)};
+  const retailResult={rows:heroDecodeTable(d.retail.rows),...heroRevive(d.retail.rest)};
+  return {meta,leadResult,retailResult,ns:heroDecodeTable(d.ns)};
+}
+async function heroLoadPrebuilt(){
+  const w=[..._sheetWarned].find(x=>x.key==='prebuilt'); if(w) _sheetWarned.delete(w);
+  if(/[?&]live=1(&|$)/.test(location.search)) return null;
+  try{
+    const mres=await fetch(PREBUILT_BASE+PREBUILT_KEY+'/meta.json',{cache:'no-cache'});
+    const meta=mres.ok?await mres.json():null;
+    if(!meta||meta.schema!==1||!meta.main){ console.warn('[prebuilt] no prepared data - reading the sheets live'); return null; }
+    const ageH=(Date.now()-Date.parse(meta.generated))/36e5;
+    if(!(ageH<PREBUILT_MAX_AGE_H)){ console.warn('[prebuilt] prepared data is '+ageH.toFixed(1)+' h old - reading the sheets live'); return null; }
+    if(meta.pageHash!==await heroPageHash()){ console.warn('[prebuilt] prepared for another version of this page - reading the sheets live until the next refresh'); return null; }
+    const d=await fetchGzJson(PREBUILT_BASE+PREBUILT_KEY+'/'+meta.main);
+    if(!d||d.schema!==1) return null;
+    if(ageH>=PREBUILT_WARN_AGE_H){
+      _sheetWarned.add({key:'prebuilt',msg:'Data was last refreshed '+Math.floor(ageH)+' h ago ('+new Date(meta.generated).toLocaleString()+')'});
+      sheetWarnBar();
+    }
+    return heroPrebuiltFromData(meta,d);
+  }catch(e){ console.warn('[prebuilt] could not use prepared data - reading the sheets live:',e); return null; }
+}
+// Export-only fields: fill them into the joined rows (same order as the lead rows) and their L1V copies.
+let _heroDetail=null;
+function heroRegisterDetail(pre,joined,l1vSrc,l1vRows){
+  _heroDetail=null;
+  if(!pre||!pre.meta.detail) return;
+  let p=null;
+  const load=()=>p||(p=fetchGzJson(PREBUILT_BASE+PREBUILT_KEY+'/'+pre.meta.detail).then(d=>{
+    if(!d||d.n!==joined.length) throw new Error('detail file does not match the loaded data');
+    for(let k=0;k<joined.length;k++){ const r=joined[k]; r.encryptMobile=d.e[k]||''; r.idVerifiedLead=d.i[k]||''; r.enquiryId=d.q[k]||''; }
+    for(let k=0;k<l1vRows.length;k++){ const a=l1vSrc[k],b=l1vRows[k]; b.encryptMobile=a.encryptMobile; b.idVerifiedLead=a.idVerifiedLead; b.enquiryId=a.enquiryId; }
+  }).catch(e=>{ p=null; throw e; }));
+  _heroDetail={load};
+  setTimeout(()=>load().catch(e=>console.warn('[prebuilt] detail file:',e)),1500);
+}
+function heroEnsureDetail(){ return _heroDetail?_heroDetail.load():Promise.resolve(); }
+
 function parseCsvToRows(csvText){
   let text=csvText;
   if(text.charCodeAt(0)===0xFEFF) text=text.slice(1);
@@ -1513,7 +1608,8 @@ function isRetailedLead(r, mode) {
   return d >= 0 && (mode === 'update' || d <= 2);
 }
 
-function exportDetailedCsv(rawJoined, filters, RT, leadsMode, filename, monthOverride, viewerMode, nsRetailRows) {
+function exportDetailedCsv(...a){ heroEnsureDetail().then(()=>exportDetailedCsvNow(...a),e=>alert('Could not load the export details ('+e.message+'). Please try again.')); }
+function exportDetailedCsvNow(rawJoined, filters, RT, leadsMode, filename, monthOverride, viewerMode, nsRetailRows) {
   if (!rawJoined || !rawJoined.length) return;
   const { months:mf, sources:sf, leadTypes:ltf, models:mdf, states:stf, cities:cf } = filters;
   const allM   = !mf  || mf.size  === 0;
@@ -1627,7 +1723,8 @@ function exportDetailedCsv(rawJoined, filters, RT, leadsMode, filename, monthOve
   exportCsv(aoa, filename);
 }
 
-function exportLeadCategDetailedCsv(rawJoined, filters, RT, leadsMode, filename, monthOverride, viewerMode, nsRetailRows) {
+function exportLeadCategDetailedCsv(...a){ heroEnsureDetail().then(()=>exportLeadCategDetailedCsvNow(...a),e=>alert('Could not load the export details ('+e.message+'). Please try again.')); }
+function exportLeadCategDetailedCsvNow(rawJoined, filters, RT, leadsMode, filename, monthOverride, viewerMode, nsRetailRows) {
   if (!rawJoined || !rawJoined.length) return;
   const { months:mf, sources:sf, leadTypes:ltf, models:mdf, states:stf, cities:cf } = filters;
   const allM   = !mf  || mf.size  === 0;
@@ -7225,28 +7322,30 @@ function App({fbUser,role,presence,onSignOut,onAdminOpen,upgradeRequested,onRequ
   const handleSync=useCallback(async()=>{
     setSyncing(true);setSyncErr(null);
     try{
+      const pre=await heroLoadPrebuilt();   // prepared data (fast); null -> read the sheets live below
       const monthEntries=Object.entries(HERO_LEAD_MASTER_BY_MONTH);
       if(!monthEntries.length)throw new Error('No Lead Master sheets configured in HERO_LEAD_MASTER_BY_MONTH.');
-      const[monthCsvs,retailCSV,nsRetailCSV]=await Promise.all([
+      const[monthCsvs,retailCSV,nsRetailCSV]=pre?[[],'','']:await Promise.all([
         Promise.all(monthEntries.map(([,url])=>fetchSheetCsv(url,true))),
         fetchSheetCsv(HERO_SHEETS_CONFIG.RETAIL_URL,true),
         fetchSheetCsv(HERO_SHEETS_CONFIG.NON_SCOPE_RETAIL_URL,true),
       ]);
       const leadRaw=monthCsvs.flatMap(csv=>parseCsvToRows(csv));
       const retailRaw=parseCsvToRows(retailCSV);
-      if(!leadRaw.length)throw new Error('No rows in Leads sheet \u2014 ensure it is shared as Anyone \u2192 Viewer.');
-      const leadResult=parseHeroLeadRows(leadRaw);
-      const retailResult=parseHeroRetailRows(retailRaw);
+      if(!pre&&!leadRaw.length)throw new Error('No rows in Leads sheet \u2014 ensure it is shared as Anyone \u2192 Viewer.');
+      const leadResult=pre?pre.leadResult:parseHeroLeadRows(leadRaw);
+      const retailResult=pre?pre.retailResult:parseHeroRetailRows(retailRaw);
       const{rows:joined,diagnostics:diag}=joinHeroData(leadResult,retailResult);
       if(!joined.length)throw new Error('No rows after join. Check opty_id / sourceLeadId column names.');
       const payload=buildPayload(joined);
       setRawJoined(joined);
       // L1 Verified subset: Direct Push / L1 Nurtured leads with a verified date
       // Month attribution: if L1_Verified_Date is in a different month than lead_month, use verified date's month
-      const l1vRows=joined.filter(r=>{
+      const l1vSrc=joined.filter(r=>{
         const wid=(r.webId||'').toLowerCase().trim();
         return (wid==='l1 nurtured'||wid==='direct push')&&r.l1VerifiedDate;
-      }).map(r=>{
+      });
+      const l1vRows=l1vSrc.map(r=>{
         const verDate=parseHeroDate(r.l1VerifiedDate);
         const verMonth=verDate?heroMonthFromDate(verDate):'';
         const l1vMonth=(verMonth&&verMonth!==r.lead_month)?verMonth:r.lead_month;
@@ -7254,11 +7353,12 @@ function App({fbUser,role,presence,onSignOut,onAdminOpen,upgradeRequested,onRequ
       });
       const l1vPayload=buildPayload(l1vRows);
       setRawJoinedL1V(l1vRows);
+      heroRegisterDetail(pre,joined,l1vSrc,l1vRows);
       setDataL1V({...l1vPayload,retailTillDate:retailResult.maxRetailDate});
       // Non-scope retail sheet has an empty first row; skip it so parseCsvToRows sees the real header
       const nsRetailCsvFixed=nsRetailCSV.replace(/^[,\r\n]+/,'');
       const nsRaw=parseCsvToRows(nsRetailCsvFixed);
-      const nsQualified=parseHeroNonScopeRetailRows(nsRaw,joined);
+      const nsQualified=pre?pre.ns:parseHeroNonScopeRetailRows(nsRaw,joined);
       setNsRetailRows(nsQualified);
       // Diagnostic hooks — assigned before any code that could throw
       window._heroNsRetailRows=nsQualified;
@@ -7334,7 +7434,7 @@ function App({fbUser,role,presence,onSignOut,onAdminOpen,upgradeRequested,onRequ
       diag.retailHeroDateCount=rd2.heroDateCount||0;
       setData({...payload, retailTillDate: retailResult.maxRetailDate});
       setDiagnostics(diag);
-      setLastSynced(new Date());
+      setLastSynced(pre?new Date(pre.meta.generated):new Date());
       // [HERO QA] full pipeline trace
       const ld=leadResult.diagnostics,rd=retailResult.diagnostics;
       console.group('[HERO QA] Hero LDR — cutoff: 03-Aug-2026');
