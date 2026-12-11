@@ -43,6 +43,17 @@ function onOpen() {
     .addItem('Upload client file (Hero Non-CPS)…', 'showClientUpload')
     .addItem('Fill Non-CPS Zone/AO/Source', 'fillNonScopeManual')
     .addToUi();
+  try { hideNonCpsBackups_(SpreadsheetApp.getActiveSpreadsheet()); } catch (e) {}   // keep backup tabs out of the way
+}
+
+// Backup tabs ("Hero Non CPS retails backup …") are kept for undo but hidden, so the tab bar stays clean.
+// They stay in the file: right-click the tab bar -> "Hidden sheets" (or View -> Hidden sheets) to open one.
+function hideNonCpsBackups_(ss) {
+  var n = 0;
+  ss.getSheets().forEach(function (s) {
+    if (/^Hero Non CPS retails.*\bbackup\b/i.test(s.getName()) && !s.isSheetHidden()) { s.hideSheet(); n++; }
+  });
+  return n;
 }
 
 function setupDailyTrigger() {
@@ -150,6 +161,8 @@ function fillNonScope_(manual) {
     var backup = sh.copyTo(ss);
     backup.setName(sh.getName() + ' backup ' +
       Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HHmm'));
+    ss.setActiveSheet(sh);
+    hideNonCpsBackups_(ss);
   }
 
   // Write only the cells that change, grouped into contiguous runs per column.

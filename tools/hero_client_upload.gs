@@ -153,6 +153,7 @@ function applyClientUpload_(payload) {
   backup.setName(sh.getName() + ' backup ' +
     Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HHmm'));
   ss.setActiveSheet(sh);
+  hideNonCpsBackups_(ss);   // non_scope_fill.gs: backups are kept but hidden
 
   var first = t.hRow + 2, width = h.length;
   var need = first - 1 + out.length;
