@@ -7275,6 +7275,78 @@ const HeroVahanGapTab = React.memo(function HeroVahanGapTab({ rawJoined }) {
         ours.unmapped > 0 && ce('div', null, Nf(ours.unmapped) + ' leads in these months have a state that is not on Vahan; they count in the all-India total only.'))));
 });
 
+/* ════════════════════════════════════════════════════════════════════
+   LEAD × RETAIL MONTH  (same view on every OEM dashboard; source: Hub Dashboards/lead-retail-tab)
+   Rows = lead month, columns = month the retail is counted in. LrmView draws the table from { leads: Map(month → n),
+   cell: Map("lead month|retail month" → n) }; the small function after it fills that from this dashboard's own rows and rules.
+   ════════════════════════════════════════════════════════════════════ */
+function lrmOrder(m) { const x = /([A-Za-z]{3})[a-z]*'(\d{2,4})/.exec(m || ''); return x ? (+x[2] % 100) * 12 + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'].indexOf(x[1]) : 0; }
+function LrmView({ leads, cell, monthSel, noun, rate, leadNoun, note, onExport, rgb, dark }) {
+  const [view, setView] = useState('n');     // n = count, pl = % of the lead month's leads, pr = % of the retail month's total
+  const v = useMemo(() => {
+    const at = (l, r) => cell.get(l + '|' + r) || 0, colAll = new Map(), all = new Set(leads.keys());
+    for (const [k, n] of cell) { const [l, r] = k.split('|'); all.add(l); colAll.set(r, (colAll.get(r) || 0) + n); }
+    const byTime = (a, b) => lrmOrder(a) - lrmOrder(b);
+    const rows = [...all].filter(m => !(monthSel && monthSel.size) || monthSel.has(m)).sort(byTime);
+    const cols = [...colAll.keys()].filter(r => rows.some(l => at(l, r))).sort(byTime);
+    const gap = [0, 0, 0, 0]; let R = 0, max = 1;
+    for (const l of rows) for (const r of cols) { const n = at(l, r); gap[Math.max(0, Math.min(3, lrmOrder(r) - lrmOrder(l)))] += n; R += n; if (n > max) max = n; }
+    const sum = (a, f) => a.reduce((s, x) => s + f(x), 0);
+    return { at, colAll, rows, cols, gap, R, max, L: sum(rows, l => leads.get(l) || 0), rowR: l => sum(cols, r => at(l, r)), colR: r => sum(rows, l => at(l, r)) };
+  }, [leads, cell, monthSel]);
+  const { at, colAll, rows, cols, gap, R, L, max, rowR, colR } = v, N = n => Number(n).toLocaleString('en-IN');
+  const pct = (a, b, d) => (b > 0 ? (a / b * 100).toFixed(d) + '%' : '—'), low = noun.toLowerCase(), leadOf = l => leads.get(l) || 0;
+  if (!rows.length) return ce('div', { style: { textAlign: 'center', padding: 60, color: '#94A3B8', fontSize: 13 } }, 'No data for the selected filters.');
+  const txt = (l, r) => { const x = at(l, r); return !x ? '' : view === 'n' ? N(x) : view === 'pl' ? pct(x, leadOf(l), 2) : pct(x, colAll.get(r), 1); };
+  const line = '1px solid #E2E8F0', td = { padding: '6px 10px', fontSize: 12, textAlign: 'right', whiteSpace: 'nowrap', borderBottom: line, borderRight: line, background: '#fff', color: '#0f172a' };
+  const th = { ...td, fontSize: 11, fontWeight: 700, background: dark, color: '#fff' }, stick = { position: 'sticky', left: 0, zIndex: 1, textAlign: 'left', fontWeight: 700 };
+  const tot = { ...td, fontWeight: 700, background: '#F1F5F9' }, bold = { ...td, fontWeight: 700 };
+  const exportData = () => onExport({ ['Lead x ' + noun.replace(/s$/, '') + ' month']: [['Lead month', leadNoun, ...cols, noun, rate],
+    ...rows.map(l => [l, leadOf(l), ...cols.map(r => at(l, r)), rowR(l), leadOf(l) ? +(rowR(l) / leadOf(l) * 100).toFixed(2) : '']),
+    [noun + ' from these lead months', L, ...cols.map(colR), R, L ? +(R / L * 100).toFixed(2) : ''], ['All ' + low + ' of the month', '', ...cols.map(r => colAll.get(r))]] });
+  const btn = (k, t) => ce('button', { key: k, type: 'button', 'aria-pressed': view === k, onClick: () => setView(k),
+    style: { padding: '4px 12px', fontSize: 11, fontWeight: 700, border: 'none', borderRadius: 18, cursor: 'pointer', fontFamily: 'inherit', background: view === k ? dark : 'transparent', color: view === k ? '#fff' : '#64748B' } }, t);
+  const kpi = (l, x) => ce('div', { key: l, style: { flex: '1 1 110px', background: '#fff', border: line, borderTop: '3px solid ' + dark, borderRadius: 10, padding: '9px 14px' } },
+    ce('div', { style: { fontSize: 10, fontWeight: 700, color: '#64748B', textTransform: 'uppercase', letterSpacing: '.05em' } }, l), ce('div', { style: { fontSize: 18, fontWeight: 800, color: '#0f172a', marginTop: 2 } }, x));
+  return ce('div', { 'data-lrm': 1 },
+    ce('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 14 } }, kpi(leadNoun, N(L)), kpi(noun, N(R)), kpi('Same month', pct(gap[0], R, 1)), kpi('Next month', pct(gap[1], R, 1)), kpi('2 months later', pct(gap[2], R, 1)), gap[3] > 0 && kpi('3+ months later', pct(gap[3], R, 1))),
+    ce('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 } },
+      ce('div', { style: { flex: '1 1 220px', fontSize: 13, fontWeight: 700, color: '#334155' } }, 'Lead month × ' + noun.replace(/s$/, '') + ' month'),
+      ce('div', { style: { display: 'inline-flex', background: '#F1F5F9', borderRadius: 20, padding: 2, border: line, gap: 2 } }, btn('n', noun), btn('pl', '% of lead month’s leads'), btn('pr', '% of month’s ' + low)),
+      onExport && ce('button', { type: 'button', onClick: exportData, style: { padding: '5px 14px', fontSize: 11, fontWeight: 700, fontFamily: 'inherit', border: '1px solid ' + dark, borderRadius: 20, background: '#fff', color: dark, cursor: 'pointer' } }, '↓ Export Excel')),
+    ce('div', { style: { overflowX: 'auto', border: line, borderRadius: 12, background: '#fff' } }, ce('table', { style: { borderCollapse: 'separate', borderSpacing: 0, width: '100%' } },
+      ce('thead', null, ce('tr', null, ce('th', { style: { ...th, ...stick, zIndex: 2 } }, 'Lead month ↓  ' + noun.replace(/s$/, '') + ' month →'), ce('th', { style: th }, leadNoun),
+        cols.map(r => ce('th', { key: r, style: th }, r)), ce('th', { style: th }, noun), ce('th', { style: th }, rate))),
+      ce('tbody', null,
+        rows.map(l => ce('tr', { key: l }, ce('td', { style: { ...td, ...stick } }, l), ce('td', { style: bold }, N(leadOf(l))),
+          cols.map(r => { const x = at(l, r), k = x / max;
+            return ce('td', { key: r, title: x ? N(x) + ' ' + low + ' in ' + r + ' from ' + l + ' leads' : undefined,
+              style: { ...td, background: x ? 'rgba(' + rgb + ',' + (0.08 + 0.72 * k).toFixed(3) + ')' : '#fff', color: k > 0.6 ? '#fff' : '#0f172a', outline: lrmOrder(r) === lrmOrder(l) ? '1px dashed #94A3B8' : undefined, outlineOffset: -2 } }, txt(l, r)); }),
+          ce('td', { style: bold }, N(rowR(l))), ce('td', { style: bold }, pct(rowR(l), leadOf(l), 2)))),
+        ce('tr', null, ce('td', { style: { ...tot, ...stick } }, noun + ' from these lead months'), ce('td', { style: tot }, N(L)), cols.map(r => ce('td', { key: r, style: tot }, N(colR(r)))), ce('td', { style: tot }, N(R)), ce('td', { style: tot }, pct(R, L, 2))),
+        ce('tr', null, ce('td', { style: { ...tot, ...stick } }, 'All ' + low + ' of the month'), ce('td', { style: tot }), cols.map(r => ce('td', { key: r, style: tot }, N(colAll.get(r)))), ce('td', { style: tot }), ce('td', { style: tot }))))),
+    ce('div', { style: { color: '#64748B', fontSize: 11, marginTop: 10, lineHeight: 1.5 } }, 'Read across: where the ' + low + ' of one lead month landed. Read down: which lead months made up one month’s ' + low + '. The dashed cell is the same month. ' +
+      'The Month filter picks the lead months (rows); On Create / On Update does not matter here because both months are shown. Recent lead months are still converting, so their ' + rate + ' will rise. ' + (note || '')));
+}
+const lrmAdd = (m, k, n) => m.set(k, (m.get(k) || 0) + n);
+/* Rows: the joined leads. Retails follow the dashboard's On Update rule (isRetailedLead); Purch. Model replaces the Model filter for them. */
+const LeadRetailMonthTab = React.memo(function LeadRetailMonthTab({ rawJoined, filters, RT, canExport }) {
+  const v = useMemo(() => {
+    const on = s => !!(s && s.size), f = (s, x) => !on(s) || s.has(x), leads = new Map(), cell = new Map(), pm = on(filters.purMdls) ? filters.purMdls : null;
+    for (const r of (rawJoined || [])) {
+      if (!r.lead_month || !f(filters.leadTypes, r.lt || 'Unknown') || !f(filters.sources, r.source || 'Unknown') || !f(filters.states, r.state || 'Unknown') || !f(filters.cities, r.city || 'Unknown')) continue;
+      const mdl = f(filters.models, r.model || 'Unknown');
+      if (mdl) lrmAdd(leads, r.lead_month, 1);
+      if (!isRetailedLead(r, 'update') || !(pm ? pm.has(canonPurMdl(r.purchasedModel || '')) : mdl)) continue;
+      const n = RT === 'dms' ? (r.retailDmsCount || 0) : RT === 'co' ? (r.retailCoCount || 0) : (r.retailCount || 1);
+      if (n) lrmAdd(cell, r.lead_month + '|' + r.booking_month, n);
+    }
+    return { leads, cell };
+  }, [rawJoined, filters, RT]);
+  return ce(LrmView, { ...v, monthSel: filters.months, noun: 'Retails', rate: 'L2R %', leadNoun: 'Leads', rgb: '234,88,12', dark: '#7C2D12',
+    note: 'Only retails linked to a lead are here.', onExport: canExport ? sheets => exportXlsx(sheets, 'Hero_Lead_x_Retail_Month') : null });
+});
+
 const TABS = [
   { id:'overview',        label:'Overview' },
   { id:'daily',           label:'Day on Day' },
@@ -7289,6 +7361,7 @@ const TABS = [
   { id:'targetdelivery',  label:'Target vs Delivery' },
   { id:'statusfunnel',    label:'Status Funnel' },
   { id:'dispersion',      label:'Retail Dispersion' },
+  { id:'leadretail', label:'Lead × Retail Month' },
   { id:'pivot',           label:'Pivot Table' },
   { id:'ageing',          label:'Retail Ageing' },
   { id:'tat',             label:'Lead → Retail TAT' },
@@ -7757,6 +7830,7 @@ function App({fbUser,role,presence,onSignOut,onAdminOpen,upgradeRequested,onRequ
       case 'geodealer':       return ce(GeoAndDealerTab,      {...props,rawJoined:wIdFilteredRawJoined,leadsMode});
       case 'targetdelivery':  return ce(TargetDeliveryTab,   {data:wIdFilteredData,filters,RT,rawJoined:wIdFilteredRawJoined,leadsMode,viewerMode:noSource,clientMode});
       case 'dispersion':      return ce(DispersionTab,       {...props,nsRetailRows:nsRetailRowsF});
+      case 'leadretail':  return ce(LeadRetailMonthTab, {rawJoined:wIdFilteredRawJoined,filters,RT,canExport:!viewerMode&&!clientMode});
       case 'pivot':       return ce(PivotTab,         {...props,rawJoined:wIdFilteredRawJoined,leadsMode});
       case 'daily':        return (role==='admin'||role==='full')?ce(HeroDailyTab,{rawJoined:wIdFilteredRawJoined,filters,months,RT,leadsMode}):null;
       case 'modelperf':    return ce(HeroModelMoMTab,     {rawJoined:wIdFilteredRawJoined,filters,months,RT,leadsMode});
